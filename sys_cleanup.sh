@@ -2,10 +2,60 @@
 set -Eeuo pipefail
 
 # ---------------------------------------------------------------------------
+# v2.7.0 (2026-12-07) — revised by Claude Opus 5.5 at the maintainer's request.
+#
+# Changes in this revision:
+#   * The Docker section now does everything by default - no flags needed:
+#     container upgrades and deletion of unused anonymous volumes are on
+#     (opt out with --no-upgrade-containers / --keep-docker-volumes).
+#   * Upgrades pull each running container's image first and only recreate
+#     containers whose image changed, and never across a major version
+#     (e.g. mongo:latest 8 -> 9): those are held back and the tag is pointed
+#     back at the running image. Only registry images are pulled.
+#   * Image retention keeps one image per repository (DOCKER_IMAGE_MAX_PER_REPO=1)
+#     and never removes deliberate rollback tags (:rollback, :prev, ...).
+#   * Post-upgrade check ignores containers that were already unhealthy.
+#
+# v2.6.0 (2026-12-06) — revised by Claude Opus 5.5 at the maintainer's request.
+#
+# Changes in this revision:
+#   * Docker image retention rewritten to work on image IDs instead of
+#     names. Digest-only references ("repo@sha256:...") were previously
+#     skipped entirely (tag "<none>") and are not "dangling" either, so they
+#     piled up forever (e.g. 8+ copies of clickhouse-server). They are now
+#     counted and removed like any other superseded image.
+#   * Retention is a per-repository cap: in-use images are always kept,
+#     plus unused rollback copies up to DOCKER_IMAGE_MAX_PER_REPO total
+#     (default 1) and at most DOCKER_IMAGE_UNUSED_BACKUPS unused (default 1).
+#     "Newest" now uses the real creation date, not `docker images` order.
+#   * In-use detection matches container image IDs, so containers running
+#     a bare/untagged image ID are protected correctly.
+#   * Compose v1/v2 name variants ("proj_svc" vs "proj-svc") count as one
+#     repository.
+#   * New --upgrade-containers: pulls newer images for each running
+#     container's tag and recreates it (compose projects via compose,
+#     standalone containers via Watchtower run-once), then reports pinned
+#     version tags that have newer releases on Docker Hub.
+#   * New --docker-only mode, which accepts --dry-run to preview all
+#     Docker removals and upgrades without changing anything.
+#   * Running containers are never touched except by --upgrade-containers:
+#     `docker system prune` (which deleted every stopped container and
+#     unused network) is replaced by a stopped-container cleanup that keeps
+#     anything with a restart policy or a volume; networks are left alone.
+#     Upgrades skip standalone containers holding anonymous volumes, give
+#     containers 60s to stop cleanly, and verify afterwards that
+#     everything previously running is running/healthy again.
+#   * Unused Docker volumes are now reported every run (largest first).
+#     New opt-in --prune-docker-volumes deletes unused anonymous volumes
+#     older than DOCKER_VOLUME_MIN_AGE_DAYS; named volumes never.
+#
 # v2.5.1 (2026-08-29) — reviewed and revised by Claude Sonnet 5, an Anthropic
 # AI model (id: claude-sonnet-5), at the maintainer's request.
 #
 # Changes in this revision:
+#   * Resilio Sync archive cleanup now also searches /media (secondary
+#     drives such as /media/data), and reports freed space measured with
+#     du, since those archives usually sit on a filesystem other than /.
 #   * Resilio Sync archive-folder cleanup now matches ".sync/Archive",
 #     ".sync/archive", and a bare ".archive" (case-insensitive), instead of
 #     only the exact-case ".sync/Archive" path - naming has varied across
@@ -40,8 +90,8 @@ set -Eeuo pipefail
 #     cleaned up.
 # ---------------------------------------------------------------------------
 
-VERSION="2.5.3"
-UPDATED="2026-08-29"
+VERSION="2.7.0"
+UPDATED="2026-12-07"
 
 echo "
  _____             _         _    _          _
@@ -108,6 +158,43 @@ SELF_UPDATE_URL="https://raw.githubusercontent.com/c2theg/srvBuilds/master/sys_c
 # rules don't cover.
 DOCKER_IMAGE_KEEP=()
 
+# Tags that deploy scripts use for a deliberate rollback copy (e.g.
+# "app:rollback", "app:prev"). Images with such a tag are never removed by
+# image retention. Set to "" to disable.
+DOCKER_IMAGE_KEEP_TAGS_REGEX='^(rollback|prev|previous|backup)$'
+
+# Per-repository image cap. Images used by a container are always kept;
+# unused images are kept as rollback copies only while the repository has
+# fewer than DOCKER_IMAGE_MAX_PER_REPO images, and never more than
+# DOCKER_IMAGE_UNUSED_BACKUPS of them. --prune-docker-images keeps none.
+DOCKER_IMAGE_MAX_PER_REPO=1
+# (Default 1: a repository with a running container keeps only what is in
+#  use - e.g. just redis:latest, no older redis kept as a rollback. A
+#  repository nothing uses keeps its newest image. Set 2 to keep one
+#  rollback copy next to the running version.)
+DOCKER_IMAGE_UNUSED_BACKUPS=1
+
+# Used by --upgrade-containers to recreate standalone (non-compose)
+# containers with their existing settings. nickfedor/watchtower is the
+# maintained fork; containrrr/watchtower is archived and fails against
+# current Docker API versions.
+WATCHTOWER_IMAGE="nickfedor/watchtower:latest"
+
+# --prune-docker-volumes only deletes unused anonymous volumes created at
+# least this many days ago. Named volumes are never deleted automatically.
+DOCKER_VOLUME_MIN_AGE_DAYS=7
+
+# Stopped containers without a restart policy and without volumes are
+# removed once they have been stopped this many days (see
+# prune_stopped_docker_containers for everything that is always kept).
+DOCKER_STOPPED_MIN_AGE_DAYS=7
+
+# --upgrade-containers: seconds a container gets to shut down cleanly before
+# being killed (databases need more than Docker's default 10s), and how long
+# to wait for recreated containers to come back running/healthy.
+DOCKER_STOP_TIMEOUT=60
+DOCKER_VERIFY_WAIT=90
+
 # ---------------------------------------------------------------------------
 # Runtime flags
 # ---------------------------------------------------------------------------
@@ -119,6 +206,8 @@ WITH_UPGRADES=false
 RECLAIM_RAM=false
 DIAGNOSTICS=false
 PRUNE_DOCKER_IMAGES=false
+UPGRADE_CONTAINERS=true      # opt out: --no-upgrade-containers
+PRUNE_DOCKER_VOLUMES=true    # opt out: --keep-docker-volumes
 
 # ---------------------------------------------------------------------------
 # Runtime state
@@ -132,6 +221,8 @@ INCOMPLETE_SNAPSHOT_DIR=""
 LOCK_FD=""
 LOCK_DIR_FALLBACK=""
 SUMMARY=()
+DOCKER_VOLUMES_UNUSED_BEFORE=()
+DOCKER_UPGRADED_COUNT=0
 
 # ---------------------------------------------------------------------------
 # Root requirement
@@ -198,13 +289,18 @@ ram_used() { free -b | awk '/Mem/ {print $3}'; }
 usage() {
     cat <<EOF
 Usage:
+  $0                       (normal run: everything below happens automatically)
   $0 [--with-upgrades] [--reclaim-ram] [--diagnostics] [--prune-docker-images]
+     [--no-upgrade-containers] [--keep-docker-volumes]
+  $0 --docker-only [--dry-run] [--prune-docker-images]
+                   [--no-upgrade-containers] [--keep-docker-volumes]
   $0 --backup-only [--dry-run] [--force]
   $0 --prune-only [--dry-run]
   $0 --help
 
 Modes:
   default          Run the cleanup workflow only.
+  --docker-only    Run only the Docker section (upgrades, prune, image retention).
   --backup-only    Run the rsync snapshot backup workflow only.
   --prune-only     Run retention pruning only; do not create a new snapshot.
 
@@ -212,13 +308,30 @@ Options (cleanup mode):
   --with-upgrades        Also run apt-get upgrade / dist-upgrade.
   --reclaim-ram          Drop page caches, compact memory, and cycle swap.
   --diagnostics          Run the slow full-disk usage scans and reports.
-  --prune-docker-images  Superseded image tags are always trimmed to one
-                         backup per repository. This additionally removes
-                         a repository entirely once it has zero containers
-                         (e.g. no lingering `docker run` history), except
-                         entries in DOCKER_IMAGE_KEEP. Off by default since
-                         an occasionally-run image may look unused between
-                         runs.
+  --prune-docker-images  Images are always trimmed to at most
+                         DOCKER_IMAGE_MAX_PER_REPO (${DOCKER_IMAGE_MAX_PER_REPO}) per repository, with
+                         at most ${DOCKER_IMAGE_UNUSED_BACKUPS} unused rollback copy. This flag keeps
+                         zero unused images: anything no container uses is
+                         removed, except entries in DOCKER_IMAGE_KEEP. Off
+                         by default since an occasionally-run image may
+                         look unused between runs.
+
+  Docker (automatic whenever Docker is installed):
+    - containers are upgraded to the newest image of the tag they run
+      (registry images only; same major version only; pinned version tags
+      are reported, not changed; each upgraded service restarts briefly,
+      then everything is checked to be running/healthy again)
+    - images: keeps what is in use, else the newest per repository, plus
+      rollback tags (${DOCKER_IMAGE_KEEP_TAGS_REGEX})
+    - unused *anonymous* volumes older than ${DOCKER_VOLUME_MIN_AGE_DAYS} days are deleted (named
+      volumes never); stopped containers without volumes/restart policy
+      older than ${DOCKER_STOPPED_MIN_AGE_DAYS} days are removed; build cache is cleared
+  --no-upgrade-containers  Skip the container upgrades.
+  --keep-docker-volumes    Only report unused volumes; delete none.
+
+Options (docker-only mode):
+  --dry-run        Show what would be removed/upgraded without changing anything.
+                   Recommended the first time on a new machine.
 
 Options (backup/prune modes):
   --dry-run        Pass --dry-run to rsync and log prune actions without deleting.
@@ -255,6 +368,21 @@ parse_args() {
             --prune-docker-images)
                 PRUNE_DOCKER_IMAGES=true
                 ;;
+            --upgrade-containers)
+                UPGRADE_CONTAINERS=true      # default; kept for compatibility
+                ;;
+            --no-upgrade-containers)
+                UPGRADE_CONTAINERS=false
+                ;;
+            --prune-docker-volumes)
+                PRUNE_DOCKER_VOLUMES=true    # default; kept for compatibility
+                ;;
+            --keep-docker-volumes)
+                PRUNE_DOCKER_VOLUMES=false
+                ;;
+            --docker-only)
+                RUN_MODE="docker"
+                ;;
             --help|-h)
                 usage
                 exit 0
@@ -269,15 +397,20 @@ parse_args() {
     done
 
     if [ "$RUN_MODE" = "cleanup" ] && { $DRY_RUN || $FORCE_BACKUP; }; then
-        die "--dry-run and --force are only valid with --backup-only or --prune-only"
+        die "--dry-run and --force are only valid with --docker-only, --backup-only or --prune-only"
     fi
 
-    if [ "$RUN_MODE" = "prune" ] && $FORCE_BACKUP; then
+    if [ "$RUN_MODE" != "backup" ] && $FORCE_BACKUP; then
         die "--force is only valid with --backup-only"
     fi
 
-    if [ "$RUN_MODE" != "cleanup" ] && { $WITH_UPGRADES || $RECLAIM_RAM || $DIAGNOSTICS || $PRUNE_DOCKER_IMAGES; }; then
-        die "--with-upgrades, --reclaim-ram, --diagnostics, and --prune-docker-images are only valid in cleanup mode"
+    if [ "$RUN_MODE" != "cleanup" ] && { $WITH_UPGRADES || $RECLAIM_RAM || $DIAGNOSTICS; }; then
+        die "--with-upgrades, --reclaim-ram, and --diagnostics are only valid in cleanup mode"
+    fi
+
+    if { [ "$RUN_MODE" = "backup" ] || [ "$RUN_MODE" = "prune" ]; } \
+        && $PRUNE_DOCKER_IMAGES; then
+        die "--prune-docker-images is only valid in cleanup or --docker-only mode"
     fi
 }
 
@@ -407,61 +540,761 @@ docker_image_is_kept() {
         if [[ "$keep_entry" == *:* ]]; then
             [ "$image_ref" = "$keep_entry" ] && return 0
         else
-            [[ "$image_ref" == "$keep_entry":* ]] && return 0
+            [[ "$image_ref" == "$keep_entry":* || "$image_ref" == "$keep_entry"@* ]] && return 0
         fi
     done
     return 1
 }
 
-# Image cleanup that needs no per-machine configuration:
-#   - Any image referenced by a container (running or stopped) is never
-#     touched, full stop.
-#   - Among images nothing references, `docker images` lists newest-created
-#     first, so the first unused tag seen per repository is that
-#     repository's most recent - it is kept as the one allowed "backup".
-#     Older unused tags of the same repository are superseded backups and
-#     are removed.
-#   - A repository's last remaining tag is kept even with zero containers,
-#     since some images (tools only ever launched with `docker run`, no
-#     lingering container) are still wanted - pass aggressive=true to also
-#     remove those entirely.
-#   - DOCKER_IMAGE_KEEP entries are always protected, on top of the above.
+# Normalize an image reference the way `docker images` prints it, so a
+# container created from "redis" or "docker.io/library/redis" matches the
+# image listed as "redis:latest".
+docker_normalize_ref() {
+    local ref="$1" last
+    ref="${ref#docker.io/library/}"
+    ref="${ref#docker.io/}"
+    ref="${ref#index.docker.io/library/}"
+    ref="${ref#index.docker.io/}"
+    last="${ref##*/}"
+    if [[ "$ref" != *@* && "$last" != *:* ]]; then
+        ref="$ref:latest"
+    fi
+    printf '%s' "$ref"
+}
+
+# Compose v1 names built images "project_service" and v2 names them
+# "project-service", so one app often lingers under both spellings on
+# long-lived hosts. Treat those as the same repository when counting copies.
+docker_repo_group() {
+    local repo="$1"
+    printf '%s' "${repo//_/-}"
+}
+
+# Image retention that needs no per-machine configuration. Works on image
+# IDs (not names), so tag refs and digest-only refs ("repo@sha256:...") of
+# the same image are counted once, and digest-only leftovers are no longer
+# invisible to cleanup.
+#   - Any image used by a container (running or stopped, matched by image
+#     ID or by the name the container was created from) is never touched.
+#   - Per repository, at most DOCKER_IMAGE_MAX_PER_REPO images are kept in
+#     total, of which at most DOCKER_IMAGE_UNUSED_BACKUPS may be unused
+#     "rollback" copies. In-use images always stay, even past the cap.
+#   - Backups are chosen by real creation date (docker image inspect),
+#     preferring images that still carry a tag over digest-only leftovers.
+#   - aggressive=true (--prune-docker-images) keeps zero unused images.
+#   - DOCKER_IMAGE_KEEP entries are always protected and not counted.
 prune_unused_docker_images() {
-    local aggressive="${1:-false}"
-    local image_ref repo
-    local -a in_use_images=() candidate_images=()
-    local -A repo_keeper_seen=()
+    local aggressive="${1:-false}" dry_run="${2:-false}"
+    local id ref repo tag digest group key line in_use allowed kept created
+    local cid_image cid_ref removed=0 failed=0 backups_kept=0
+    local -A used_ids=() used_refs=() id_created=() group_ids=() group_id_refs=()
+    local -A id_tagged=() id_protected=() group_id_repo=() used_spellings=()
+    local -a remove_refs=() candidates=() sorted=() refs=()
 
-    while IFS= read -r image_ref; do
-        [ -n "$image_ref" ] && in_use_images+=("$image_ref")
-    done < <(docker ps -a --format '{{.Image}}' 2>/dev/null)
+    # Note: "repo@sha256:..." rows that share an image ID with a tag are NOT
+    # separate copies and cannot be removed on their own: with Docker's
+    # containerd image store, `docker rmi repo@sha256:...` deletes the whole
+    # image including its tags. They are display entries; leave them be.
 
-    while IFS= read -r image_ref; do
-        [ -n "$image_ref" ] || continue
-        [[ "$image_ref" == *"<none>"* ]] && continue
-        printf '%s\n' "${in_use_images[@]}" | grep -qxF -- "$image_ref" && continue
-        if docker_image_is_kept "$image_ref"; then
-            echo "    [i] keeping unused image (protected by DOCKER_IMAGE_KEEP): $image_ref"
+    while IFS=$'\t' read -r cid_image cid_ref; do
+        [ -n "$cid_image" ] && used_ids["$cid_image"]=1
+        [ -n "$cid_ref" ] && used_refs["$(docker_normalize_ref "$cid_ref")"]=1
+    done < <(docker ps -aq 2>/dev/null | xargs -r docker inspect \
+        --format '{{.Image}}{{"\t"}}{{.Config.Image}}' 2>/dev/null || true)
+
+    while IFS=$'\t' read -r id repo tag digest; do
+        [ -n "$id" ] || continue
+        [ "$repo" != "<none>" ] || continue   # dangling; `image prune` below
+        if [ "$tag" != "<none>" ]; then
+            ref="$repo:$tag"
+        elif [ "$digest" != "<none>" ]; then
+            ref="$repo@$digest"
+        else
+            continue
+        fi
+        group=$(docker_repo_group "$repo")
+        key="$group|$id"
+        if [ -z "${group_id_refs[$key]+x}" ]; then
+            group_ids["$group"]+="$id "
+            group_id_refs["$key"]=""
+            group_id_repo["$key"]="$repo"
+        fi
+        case $'\n'"${group_id_refs[$key]}" in
+            *$'\n'"$ref"$'\n'*) ;;
+            *) group_id_refs["$key"]+="$ref"$'\n' ;;
+        esac
+        if [ "$tag" != "<none>" ]; then id_tagged["$key"]=1; fi
+        if docker_image_is_kept "$ref"; then id_protected["$id"]=1; fi
+        if [ -n "$DOCKER_IMAGE_KEEP_TAGS_REGEX" ] && [ "$tag" != "<none>" ] \
+            && [[ "$tag" =~ $DOCKER_IMAGE_KEEP_TAGS_REGEX ]]; then
+            id_protected["$id"]=1
+        fi
+        if [ -n "${used_refs[$(docker_normalize_ref "$ref")]:-}" ]; then used_ids["$id"]=1; fi
+    done < <(docker images --no-trunc --digests \
+        --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.Digest}}' 2>/dev/null || true)
+
+    for group in "${!group_ids[@]}"; do
+        in_use=0
+        candidates=()
+        for id in ${group_ids[$group]}; do
+            if [ -n "${used_ids[$id]:-}" ]; then
+                in_use=$(( in_use + 1 ))
+                used_spellings["$group"]+=" ${group_id_repo[$group|$id]} "
+                continue
+            fi
+            if [ -n "${id_protected[$id]:-}" ]; then
+                echo "    [i] keeping ${group_id_refs[$group|$id]%%$'\n'*} (rollback tag or DOCKER_IMAGE_KEEP)"
+                continue
+            fi
+            if [ -z "${id_created[$id]+x}" ]; then
+                id_created["$id"]=$(docker image inspect --format '{{.Created}}' "$id" 2>/dev/null || echo 0)
+            fi
+            candidates+=("${id_tagged[$group|$id]:-0}"$'\t'"${id_created[$id]:-0}"$'\t'"$id")
+        done
+        [ "${#candidates[@]}" -gt 0 ] || continue
+
+        # When one spelling of a compose-built name is in use ("proj-svc",
+        # compose v2), the other spelling ("proj_svc", from old v1
+        # docker-compose) is a stale build that compose will never run
+        # again - it is not a useful rollback copy, so remove it.
+        if [ "$in_use" -gt 0 ]; then
+            local -a same_spelling=()
+            for line in "${candidates[@]}"; do
+                id="${line##*$'\t'}"
+                if [[ "${used_spellings[$group]}" == *" ${group_id_repo[$group|$id]} "* ]]; then
+                    same_spelling+=("$line")
+                else
+                    mapfile -t refs < <(printf '%s' "${group_id_refs[$group|$id]}")
+                    remove_refs+=("${refs[@]}")
+                fi
+            done
+            candidates=("${same_spelling[@]}")
+            [ "${#candidates[@]}" -gt 0 ] || continue
+        fi
+
+        if $aggressive; then
+            allowed=0
+        else
+            allowed=$(( DOCKER_IMAGE_MAX_PER_REPO - in_use ))
+            if [ "$allowed" -gt "$DOCKER_IMAGE_UNUSED_BACKUPS" ]; then allowed=$DOCKER_IMAGE_UNUSED_BACKUPS; fi
+            if [ "$allowed" -lt 0 ]; then allowed=0; fi
+        fi
+
+        # Tagged before digest-only, then newest first.
+        mapfile -t sorted < <(printf '%s\n' "${candidates[@]}" | sort -t $'\t' -k1,1nr -k2,2r)
+        kept=0
+        for line in "${sorted[@]}"; do
+            IFS=$'\t' read -r _ created id <<< "$line"
+            mapfile -t refs < <(printf '%s' "${group_id_refs[$group|$id]}")
+            if [ "$kept" -lt "$allowed" ]; then
+                kept=$(( kept + 1 ))
+                backups_kept=$(( backups_kept + 1 ))
+                if $dry_run; then
+                    echo "    [i] would keep unused rollback copy of $group: ${refs[0]} (created ${created%%T*})"
+                fi
+                continue
+            fi
+            remove_refs+=("${refs[@]}")
+        done
+    done
+
+    if [ "${#remove_refs[@]}" -gt 0 ]; then
+        if $dry_run; then
+            echo "    [dry-run] would remove ${#remove_refs[@]} superseded/unused image reference(s):"
+            printf '        %s\n' "${remove_refs[@]}"
+        else
+            echo "    [>] removing ${#remove_refs[@]} superseded/unused image reference(s):"
+            # Tag names first. A "repo@sha256:" name deletes the whole image
+            # (containerd store), so it is only removed once no tag points at
+            # that image any more - i.e. never while any other name (one this
+            # run decided to keep) still uses it.
+            local -a ordered_refs=()
+            for ref in "${remove_refs[@]}"; do [[ "$ref" == *@sha256:* ]] || ordered_refs+=("$ref"); done
+            for ref in "${remove_refs[@]}"; do [[ "$ref" == *@sha256:* ]] && ordered_refs+=("$ref"); done
+            for ref in "${ordered_refs[@]}"; do
+                if [[ "$ref" == *@sha256:* ]] \
+                    && [ "$(docker image inspect --format '{{len .RepoTags}}' "$ref" 2>/dev/null || echo 0)" != "0" ]; then
+                    echo "        [i] kept $ref (image still tagged under another name)"
+                    continue
+                fi
+                if docker rmi "$ref" >/dev/null 2>&1; then
+                    removed=$(( removed + 1 ))
+                    echo "        $ref"
+                elif docker image inspect "$ref" >/dev/null 2>&1; then
+                    failed=$(( failed + 1 ))
+                    echo "        [!] could not remove (still referenced?): $ref"
+                fi
+            done
+            echo "    [i] removed $removed reference(s), $failed could not be removed"
+        fi
+    else
+        echo "    [i] no superseded images to remove"
+    fi
+    echo "    [i] kept $backups_kept unused image(s): the newest of each repository nothing runs (remove all: --prune-docker-images)"
+
+
+    # Dangling (<none>:<none>) images have no name and are never in use.
+    if ! $dry_run; then
+        docker image prune -f >/dev/null 2>&1 || true
+    fi
+}
+
+# Print pinned version tags (e.g. qdrant:v1.19.1, nginx:1.31.7-alpine) that
+# have a newer release of the same flavour on Docker Hub. Report only: a
+# pinned tag is a deliberate choice, and jumping versions of a database
+# (MongoDB featureCompatibilityVersion, Qdrant one-minor-at-a-time,
+# ClickHouse settings changes) can need a migration step, so the script
+# tells you what to change and where instead of changing it for you.
+# Input lines on stdin: "container<TAB>image ref<TAB>where it is defined".
+report_newer_pinned_tags() {
+    if ! have_cmd python3; then
+        echo "    [i] python3 not found; skipping newer-version check for pinned tags"
+        cat >/dev/null
+        return 0
+    fi
+    # The heredoc below is python's stdin (the script), so the container
+    # list is passed as an argument instead.
+    local input
+    input=$(cat)
+    python3 -I - "$input" <<'PY' 2>/dev/null || true
+import json, re, sys, urllib.request
+
+VER = re.compile(r'^(v?)(\d+(?:\.\d+)*)(.*)$')
+cache = {}
+
+def hub_tags(repo):
+    if repo in cache:
+        return cache[repo]
+    path = repo if '/' in repo else 'library/' + repo
+    url = 'https://hub.docker.com/v2/repositories/%s/tags?page_size=100&ordering=last_updated' % path
+    tags = []
+    for _ in range(5):
+        if not url:
+            break
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'sys_cleanup'})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+        except Exception:
+            break
+        tags += [t.get('name', '') for t in data.get('results', [])]
+        url = data.get('next')
+    cache[repo] = tags
+    return tags
+
+found = False
+for line in sys.argv[1].splitlines():
+    parts = line.rstrip('\n').split('\t')
+    if len(parts) != 3:
+        continue
+    name, ref, where = parts
+    ref = ref.split('@', 1)[0]
+    if ':' not in ref.rsplit('/', 1)[-1]:
+        continue
+    repo, tag = ref.rsplit(':', 1)
+    first = repo.split('/', 1)[0]
+    if '/' in repo and ('.' in first or ':' in first or first == 'localhost'):
+        if first not in ('docker.io', 'index.docker.io'):
+            continue                    # only Docker Hub is queried
+        repo = repo.split('/', 1)[1]
+    if repo.startswith('library/'):
+        repo = repo[len('library/'):]
+    m = VER.match(tag)
+    if not m:
+        continue
+    pre, ver, suf = m.groups()
+    cur = tuple(int(x) for x in ver.split('.'))
+    best = best_major = None
+    for t in hub_tags(repo):
+        mm = VER.match(t)
+        if not mm or mm.group(1) != pre or mm.group(3) != suf:
+            continue
+        v = tuple(int(x) for x in mm.group(2).split('.'))
+        if len(v) != len(cur) or v <= cur:
+            continue
+        if best is None or v > best[0]:
+            best = (v, t)
+        if v[0] == cur[0] and (best_major is None or v > best_major[0]):
+            best_major = (v, t)
+    if not best:
+        continue
+    found = True
+    msg = '    [!] %s: %s:%s -> newest %s' % (name, repo, tag, best[1])
+    if best_major and best_major[1] != best[1]:
+        msg += ' (newest in same major: %s)' % best_major[1]
+    print(msg)
+    print('        change the tag in: %s' % where)
+if not found:
+    print('    [i] no newer releases found for pinned tags (or Docker Hub unreachable)')
+PY
+}
+
+# Major version of an image ("8" for redis 8.2.1), from the *_VERSION env
+# var official images set for their own software (REDIS_VERSION,
+# MONGO_VERSION, NGINX_VERSION, ...), else the OCI version label. Prints
+# nothing when it cannot tell.
+docker_image_major_version() {
+    local img="$1" repo="$2" key v
+    key=$(basename -- "$repo" | tr 'a-z.-' 'A-Z__')_VERSION
+    v=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$img" 2>/dev/null \
+        | awk -F= -v k="$key" '$1 == k {print $2; exit}' || true)
+    if ! [[ "$v" =~ ^v?[0-9]+ ]]; then
+        v=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$img" 2>/dev/null || true)
+    fi
+    [[ "$v" =~ ^v?([0-9]+) ]] && printf '%s' "${BASH_REMATCH[1]}"
+    return 0
+}
+
+# Bring every running container up to the newest image for the tag it was
+# created from (":latest", "8-alpine", "v1.20.2" rebuilt with fixes, ...).
+# Runs by default (opt out with --no-upgrade-containers). For each running
+# container whose image came from a registry:
+#   1. pull its tag; if the image did not change, nothing happens;
+#   2. if the tag now points to a different MAJOR version (e.g. mongo:latest
+#      8.x -> 9.x), the container is NOT recreated and the tag is pointed
+#      back at the running image - major upgrades of databases can need
+#      migration steps, so that stays a manual decision;
+#   3. otherwise the container is recreated on the new image:
+#      - compose-managed: `docker compose up -d --no-deps <changed services>`
+#        in the project's own directory (compose files, .env, networks and
+#        anonymous volumes are kept; only changed services are touched,
+#        and they also pick up any edits made to the compose file);
+#      - standalone (`docker run`): Watchtower run-once, which copies the
+#        container's full configuration. Skipped when the container keeps
+#        data in an anonymous volume, since that would not carry over.
+# Locally built images (no registry digest) and containers running a bare
+# image ID are skipped: there is nothing to pull. Pinned version tags are
+# never rewritten; newer releases are reported (report_newer_pinned_tags).
+upgrade_docker_containers() {
+    local dry_run="${1:-false}"
+    local sep=$'\x1f' name ref img_id project wd files service vols new_id f tag last repo
+    local old_major new_major entry
+    local n_local=0 n_current=0 n_held=0 n_upgraded=0
+    local -a compose_cmd=() fargs=() flist=() svcs=() standalone_changed=() pinned=() targets=()
+    local -A compose_meta=() compose_changed=() pull_ok=()
+
+    if docker compose version >/dev/null 2>&1; then
+        compose_cmd=(docker compose)
+    elif have_cmd docker-compose; then
+        compose_cmd=(docker-compose)
+    fi
+
+    while IFS="$sep" read -r name ref img_id project wd files service vols; do
+        [ -n "$name" ] || continue
+        name="${name#/}"
+        [ "$project" = "<no value>" ] && project=""
+        [ "$files" = "<no value>" ] && files=""
+
+        if [[ "$ref" =~ ^(sha256:)?[0-9a-f]{12,64}$ ]]; then
+            echo "    [i] $name: runs untagged image ${ref:0:19}; recreate it from a named tag to make it upgradable"
             continue
         fi
 
-        repo="${image_ref%:*}"
-        if [ -z "${repo_keeper_seen[$repo]:-}" ]; then
-            repo_keeper_seen["$repo"]=1
-            $aggressive || continue
+        last="${ref%%@*}"; last="${last##*/}"
+        tag=""; [[ "$last" == *:* ]] && tag="${last##*:}"
+        if [[ "$tag" =~ ^v?[0-9]+\.[0-9]+ ]]; then
+            if [ -n "$files" ]; then
+                pinned+=("$name"$'\t'"$ref"$'\t'"$files")
+            else
+                pinned+=("$name"$'\t'"$ref"$'\t'"docker run command for '$name' (standalone container)")
+            fi
         fi
-        candidate_images+=("$image_ref")
-    done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
 
-    if [ "${#candidate_images[@]}" -gt 0 ]; then
-        echo "    [>] removing superseded/unused Docker images:"
-        printf '        %s\n' "${candidate_images[@]}"
-        printf '%s\n' "${candidate_images[@]}" | xargs -r docker rmi 2>/dev/null || true
+        # Only images that came from a registry are pulled. This also avoids
+        # ever pulling a same-named image someone else published for a name
+        # that is really a local build.
+        if [ "$(docker image inspect --format '{{len .RepoDigests}}' "$img_id" 2>/dev/null || echo 0)" = "0" ]; then
+            n_local=$(( n_local + 1 ))
+            continue
+        fi
+
+        if [ -n "$project" ] && [ -n "$files" ] && [ "${#compose_cmd[@]}" -gt 0 ]; then
+            :
+        else
+            project=""
+            if [[ " $vols " =~ \ [0-9a-f]{64}\  ]]; then
+                echo "    [!] $name: keeps data in an anonymous volume; NOT upgrading automatically."
+                echo "        Move that data to a named volume or bind mount first, then upgrade by hand."
+                continue
+            fi
+        fi
+        targets+=("$name$sep$ref$sep$img_id$sep$project$sep$wd$sep$files$sep$service")
+    done < <(docker ps -q 2>/dev/null | xargs -r docker inspect --format \
+        '{{.Name}}{{"\x1f"}}{{.Config.Image}}{{"\x1f"}}{{.Image}}{{"\x1f"}}{{index .Config.Labels "com.docker.compose.project"}}{{"\x1f"}}{{index .Config.Labels "com.docker.compose.project.working_dir"}}{{"\x1f"}}{{index .Config.Labels "com.docker.compose.project.config_files"}}{{"\x1f"}}{{index .Config.Labels "com.docker.compose.service"}}{{"\x1f"}}{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' \
+        2>/dev/null || true)
+
+    [ "$n_local" -gt 0 ] && echo "    [i] $n_local container(s) run locally built images; nothing to pull for those"
+
+    for entry in "${targets[@]}"; do
+        IFS="$sep" read -r name ref img_id project wd files service <<< "$entry"
+        if $dry_run; then
+            echo "    [dry-run] $name: would pull $ref and recreate if the image changed (same major version only)"
+            continue
+        fi
+        if [ -z "${pull_ok[$ref]+x}" ]; then
+            if docker pull -q "$ref" >/dev/null 2>&1; then pull_ok["$ref"]=1; else pull_ok["$ref"]=0; fi
+        fi
+        if [ "${pull_ok[$ref]}" != 1 ]; then
+            echo "    [!] $name: could not pull $ref; leaving it as is"
+            continue
+        fi
+        new_id=$(docker image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)
+        if [ -z "$new_id" ] || [ "$new_id" = "$img_id" ]; then
+            n_current=$(( n_current + 1 ))
+            continue
+        fi
+        repo="${ref%%@*}"
+        [[ "${repo##*/}" == *:* ]] && repo="${repo%:*}"
+        old_major=$(docker_image_major_version "$img_id" "$repo")
+        new_major=$(docker_image_major_version "$new_id" "$repo")
+        if [ -n "$old_major" ] && [ -n "$new_major" ] && [ "$old_major" != "$new_major" ]; then
+            n_held=$(( n_held + 1 ))
+            echo "    [!] $name: $ref is now major version $new_major (running $old_major) - NOT upgraded."
+            echo "        Major upgrades can need migration steps; pin a version tag or upgrade by hand."
+            # Point the tag back at the running image so nothing else (a
+            # later `compose up`, a reboot-time recreate) jumps by accident.
+            docker tag "$img_id" "$ref" >/dev/null 2>&1 || true
+            continue
+        fi
+        echo "    [>] $name: newer $ref${new_major:+ (v$new_major)}"
+        if [ -n "$project" ]; then
+            compose_meta["$project"]="$wd$sep$files"
+            compose_changed["$project"]+="$service "
+        else
+            standalone_changed+=("$name")
+        fi
+    done
+
+    for project in "${!compose_changed[@]}"; do
+        IFS="$sep" read -r wd files <<< "${compose_meta[$project]}"
+        IFS=',' read -ra flist <<< "$files"
+        fargs=()
+        for f in "${flist[@]}"; do
+            [[ "$f" == /* ]] || f="$wd/$f"
+            if [ ! -f "$f" ]; then
+                echo "    [!] $project: compose file missing ($f); not recreating ${compose_changed[$project]}"
+                fargs=()
+                break
+            fi
+            fargs+=(-f "$f")
+        done
+        [ "${#fargs[@]}" -gt 0 ] || continue
+        read -ra svcs <<< "${compose_changed[$project]}"
+        mapfile -t svcs < <(printf '%s\n' "${svcs[@]}" | sort -u)
+        echo "    [>] $project: recreating ${svcs[*]}"
+        if "${compose_cmd[@]}" --project-directory "$wd" -p "$project" "${fargs[@]}" \
+            up -d --no-deps --timeout "$DOCKER_STOP_TIMEOUT" "${svcs[@]}" 2>&1 | sed 's/^/        /'; then
+            n_upgraded=$(( n_upgraded + ${#svcs[@]} ))
+        else
+            echo "    [!] $project: 'up -d' failed; check the project manually"
+        fi
+    done
+
+    if [ "${#standalone_changed[@]}" -gt 0 ]; then
+        echo "    [>] recreating with $WATCHTOWER_IMAGE (run-once): ${standalone_changed[*]}"
+        if docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                "$WATCHTOWER_IMAGE" --run-once --no-pull \
+                --stop-timeout "${DOCKER_STOP_TIMEOUT}s" "${standalone_changed[@]}" 2>&1 | sed 's/^/        /'; then
+            n_upgraded=$(( n_upgraded + ${#standalone_changed[@]} ))
+        else
+            echo "    [!] watchtower failed; recreate these containers manually: ${standalone_changed[*]}"
+        fi
     fi
 
-    # Dangling (<none>:<none>) images have no name to match against the
-    # keep-list and are never one of the protected images by definition.
-    docker image prune -f 2>/dev/null || true
+    DOCKER_UPGRADED_COUNT=$n_upgraded
+    if ! $dry_run; then
+        echo "    [i] upgraded $n_upgraded, already current $n_current, held back (major version) $n_held"
+        [ "$n_upgraded" -gt 0 ] && SUMMARY+=("Containers upgraded|$n_upgraded")
+    fi
+
+    echo "  -- Pinned version tags with newer releases (report only) "
+    if [ "${#pinned[@]}" -eq 0 ]; then
+        echo "    [i] no running containers use pinned version tags"
+    else
+        printf '%s\n' "${pinned[@]}" | report_newer_pinned_tags
+    fi
+}
+
+# Unused Docker volumes are often the bulk of a long-lived host's disk:
+# every image that declares VOLUME (ClickHouse, MongoDB, Qdrant, Redis, ...)
+# gets an anonymous volume per container unless one is named, and it is
+# left behind when that container is removed or recreated with `docker run`.
+#   - Always: report unused volumes, largest first, split into anonymous
+#     (64-hex name) and named.
+#   - --prune-docker-volumes: delete unused *anonymous* volumes created more
+#     than DOCKER_VOLUME_MIN_AGE_DAYS ago. Named volumes are never deleted -
+#     a name means someone meant to keep it - only listed with the command
+#     to remove them by hand. Deletion is irreversible: preview with
+#     --docker-only --dry-run first.
+#   - Only volumes that were already unused *before* this run removed any
+#     stopped containers are eligible (DOCKER_VOLUMES_UNUSED_BEFORE), so
+#     the data of a container that merely happened to be stopped is safe.
+handle_unused_docker_volumes() {
+    local prune="${1:-false}" dry_run="${2:-false}"
+    local sep=$'\x1f' name created project bytes kind age_days now_epoch created_epoch line
+    local anon_bytes=0 named_bytes=0 anon_count=0 named_count=0
+    local elig_bytes=0 elig_count=0 removed=0 removed_bytes=0 shown=0
+    local recent_anon=0 recent_anon_bytes=0 tiny=0
+    local -A vol_bytes=() eligible=()
+    local -a rows=() sorted=()
+
+    if [ "${#DOCKER_VOLUMES_UNUSED_BEFORE[@]}" -eq 0 ]; then
+        echo "    [i] no unused volumes"
+        return 0
+    fi
+    for name in "${DOCKER_VOLUMES_UNUSED_BEFORE[@]}"; do eligible["$name"]=1; done
+
+    # Sizes from `docker system df -v` (decimal units, e.g. 1.2GB).
+    while read -r name bytes; do
+        [ -n "$name" ] && vol_bytes["$name"]=$bytes
+    done < <(docker system df -v 2>/dev/null | awk '
+        /^VOLUME NAME/ { on = 1; next }
+        on && NF == 0  { on = 0 }
+        on && NF >= 3  {
+            s = $NF; n = s + 0; u = s; sub(/^[0-9.]+/, "", u)
+            m = (u == "kB" || u == "KB") ? 1e3 : (u == "MB") ? 1e6 : (u == "GB") ? 1e9 : (u == "TB") ? 1e12 : 1
+            printf "%s %.0f\n", $1, n * m
+        }' || true)
+
+    now_epoch=$(date +%s)
+    while IFS="$sep" read -r name created project; do
+        [ -n "$name" ] || continue
+        [ -n "${eligible[$name]:-}" ] || continue
+        [ "$project" = "<no value>" ] && project=""
+        bytes=${vol_bytes[$name]:-0}
+        created_epoch=$(date -d "$created" +%s 2>/dev/null || echo "$now_epoch")
+        age_days=$(( (now_epoch - created_epoch) / 86400 ))
+        if [[ "$name" =~ ^[0-9a-f]{64}$ ]]; then
+            kind=anonymous
+            anon_count=$(( anon_count + 1 )); anon_bytes=$(( anon_bytes + bytes ))
+            if [ "$age_days" -le 30 ] && [ "$bytes" -ge 100000000 ]; then
+                recent_anon=$(( recent_anon + 1 )); recent_anon_bytes=$(( recent_anon_bytes + bytes ))
+            fi
+            if [ "$age_days" -ge "$DOCKER_VOLUME_MIN_AGE_DAYS" ]; then
+                elig_count=$(( elig_count + 1 )); elig_bytes=$(( elig_bytes + bytes ))
+            fi
+        else
+            kind=named
+            named_count=$(( named_count + 1 )); named_bytes=$(( named_bytes + bytes ))
+        fi
+        rows+=("$bytes$sep$kind$sep$age_days$sep$name$sep${project:--}")
+    done < <(docker volume inspect --format \
+        '{{.Name}}{{"\x1f"}}{{.CreatedAt}}{{"\x1f"}}{{index .Labels "com.docker.compose.project"}}' \
+        "${DOCKER_VOLUMES_UNUSED_BEFORE[@]}" 2>/dev/null || true)
+
+    [ "${#rows[@]}" -gt 0 ] || { echo "    [i] no unused volumes"; return 0; }
+    mapfile -t sorted < <(printf '%s\n' "${rows[@]}" | sort -t "$sep" -k1,1nr)
+
+    echo "    [i] unused anonymous volumes: $anon_count ($(numfmt --to=si --suffix=B "$anon_bytes"))"
+    echo "    [i] unused named volumes    : $named_count ($(numfmt --to=si --suffix=B "$named_bytes"))"
+    echo "    Largest unused volumes:"
+    printf '      %9s  %-9s  %6s  %-20s  %s\n' SIZE KIND AGE PROJECT NAME
+    for line in "${sorted[@]}"; do
+        [ "$shown" -lt 15 ] || break
+        shown=$(( shown + 1 ))
+        IFS="$sep" read -r bytes kind age_days name project <<< "$line"
+        printf '      %9s  %-9s  %5sd  %-20s  %s\n' \
+            "$(numfmt --to=si --suffix=B "$bytes")" "$kind" "$age_days" "${project:0:20}" "$name"
+    done
+
+    # Many sizeable anonymous volumes orphaned recently means something keeps
+    # recreating a container (cron `docker run` without --rm, `compose down`
+    # + `up`, a CI deploy) and leaves the old data volume behind each time.
+    # Cleanup only treats the symptom, so point at the cause.
+    if [ "$recent_anon" -ge 5 ]; then
+        echo "    [!] LEAK: $recent_anon anonymous volumes >100MB were orphaned in the last 30 days"
+        echo "        ($(numfmt --to=si --suffix=B "$recent_anon_bytes")). Something recreates a container without reusing its"
+        echo "        volume. Find it: compare 'ls \$(docker volume inspect -f {{.Mountpoint}} <name>)'"
+        echo "        of the newest unused volume with: docker ps --format '{{.Names}}: {{.Mounts}}'"
+        echo "        Fix: give that VOLUME path a named volume or bind mount, or use 'docker run --rm'."
+    fi
+
+    if ! $prune; then
+        if [ "$elig_count" -gt 0 ]; then
+            echo "    [i] $elig_count unused anonymous volume(s) older than ${DOCKER_VOLUME_MIN_AGE_DAYS}d ($(numfmt --to=si --suffix=B "$elig_bytes")) can be deleted"
+            echo "        with --prune-docker-volumes (preview: --docker-only --prune-docker-volumes --dry-run)"
+        fi
+        if [ "$named_count" -gt 0 ]; then
+            echo "    [i] named volumes are never deleted automatically; remove one with: docker volume rm <name>"
+        fi
+        return 0
+    fi
+
+    for line in "${sorted[@]}"; do
+        IFS="$sep" read -r bytes kind age_days name project <<< "$line"
+        [ "$kind" = anonymous ] || continue
+        [ "$age_days" -ge "$DOCKER_VOLUME_MIN_AGE_DAYS" ] || continue
+        if $dry_run; then
+            if [ "$bytes" -lt 1000000 ]; then
+                tiny=$(( tiny + 1 ))
+            else
+                echo "    [dry-run] would delete volume $name ($(numfmt --to=si --suffix=B "$bytes"), ${age_days}d old)"
+            fi
+        elif docker volume rm "$name" >/dev/null 2>&1; then
+            removed=$(( removed + 1 )); removed_bytes=$(( removed_bytes + bytes ))
+        else
+            echo "    [!] could not delete volume (now in use?): $name"
+        fi
+    done
+    if $dry_run; then
+        if [ "$tiny" -gt 0 ]; then
+            echo "    [dry-run] ...plus $tiny empty/near-empty (<1MB) volume(s), not listed"
+        fi
+        echo "    [dry-run] total: $elig_count volume(s), $(numfmt --to=si --suffix=B "$elig_bytes")"
+    else
+        echo "    [>] deleted $removed unused anonymous volume(s), $(numfmt --to=si --suffix=B "$removed_bytes")"
+    fi
+    if [ "$named_count" -gt 0 ]; then
+        echo "    [i] $named_count named volume(s) left untouched; remove by hand with: docker volume rm <name>"
+    fi
+}
+
+# After upgrades, confirm every container that was running beforehand is
+# running again (and healthy, if it has a healthcheck). Waits up to
+# DOCKER_VERIFY_WAIT seconds for containers still starting.
+verify_containers_running() {
+    local name state health waited=0 pending bad
+    local -a names=("$@")
+    [ "${#names[@]}" -gt 0 ] || return 0
+    while :; do
+        pending=0
+        bad=()
+        for name in "${names[@]}"; do
+            read -r state health < <(docker inspect --format \
+                '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+                "$name" 2>/dev/null || echo "missing none")
+            if [ "$state" = running ] && [ "$health" != starting ] && [ "$health" != unhealthy ]; then
+                continue
+            fi
+            if [ "$state" = running ] && [ "$health" = starting ]; then pending=1; fi
+            [ "$state" = restarting ] && pending=1
+            bad+=("$name ($state${health:+, health: $health})")
+        done
+        if [ "${#bad[@]}" -eq 0 ]; then
+            echo "    [+] all ${#names[@]} previously running container(s) are running"
+            return 0
+        fi
+        if [ "$pending" -eq 0 ] || [ "$waited" -ge "$DOCKER_VERIFY_WAIT" ]; then break; fi
+        sleep 5
+        waited=$(( waited + 5 ))
+    done
+    echo "    [!] NOT running/healthy after upgrade - check these now (docker logs <name>):"
+    printf '        %s\n' "${bad[@]}"
+    SUMMARY+=("Containers needing attention|${#bad[@]}")
+}
+
+# Stopped containers are removed only when that is clearly harmless:
+#   - kept if they have a restart policy (always / unless-stopped /
+#     on-failure): they are meant to be running and may just be down after
+#     a daemon restart or crash;
+#   - kept if they hold any volume: removing the container would orphan
+#     that data, and a later --prune-docker-volumes run could delete it;
+#   - kept if they stopped less than DOCKER_STOPPED_MIN_AGE_DAYS ago.
+# Everything else (finished one-off `docker run` leftovers) is removed.
+# Networks are not pruned at all: they take no disk space, and removing
+# one that a compose file declares `external` breaks its next `up`.
+prune_stopped_docker_containers() {
+    local dry_run="${1:-false}" sep=$'\x1f' id name policy finished created vols
+    local ts epoch now age_days removed=0 kept=0
+    now=$(date +%s)
+    while IFS="$sep" read -r id name policy finished created vols; do
+        [ -n "$id" ] || continue
+        name="${name#/}"
+        case "$policy" in
+            always|unless-stopped|on-failure)
+                kept=$(( kept + 1 )); continue ;;
+        esac
+        if [ -n "${vols// /}" ]; then
+            kept=$(( kept + 1 )); continue
+        fi
+        ts="$finished"
+        [[ "$ts" == 0001-* ]] && ts="$created"     # created but never started
+        epoch=$(date -d "$ts" +%s 2>/dev/null || echo "$now")
+        age_days=$(( (now - epoch) / 86400 ))
+        if [ "$age_days" -lt "$DOCKER_STOPPED_MIN_AGE_DAYS" ]; then
+            kept=$(( kept + 1 )); continue
+        fi
+        if $dry_run; then
+            echo "    [dry-run] would remove stopped container $name (stopped ${age_days}d ago, no volumes, no restart policy)"
+        elif docker rm "$id" >/dev/null 2>&1; then
+            removed=$(( removed + 1 ))
+            echo "    [>] removed stopped container $name (stopped ${age_days}d ago)"
+        fi
+    done < <(docker ps -aq --filter status=exited --filter status=created --filter status=dead 2>/dev/null \
+        | xargs -r docker inspect --format \
+        '{{.Id}}{{"\x1f"}}{{.Name}}{{"\x1f"}}{{.HostConfig.RestartPolicy.Name}}{{"\x1f"}}{{.State.FinishedAt}}{{"\x1f"}}{{.Created}}{{"\x1f"}}{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' \
+        2>/dev/null || true)
+    echo "    [i] stopped containers: removed $removed, kept $kept (restart policy, volumes, or stopped <${DOCKER_STOPPED_MIN_AGE_DAYS}d)"
+}
+
+# Total bytes Docker uses (images, containers, volumes, build cache), from
+# `docker system df` (decimal units).
+docker_disk_bytes() {
+    docker system df --format '{{.Size}}' 2>/dev/null | awk '
+        { n = $1 + 0; u = $1; sub(/^[0-9.]+/, "", u)
+          m = (u == "kB" || u == "KB") ? 1e3 : (u == "MB") ? 1e6 : (u == "GB") ? 1e9 : (u == "TB") ? 1e12 : 1
+          t += n * m }
+        END { printf "%.0f\n", t + 0 }' || echo 0
+}
+
+# Everything Docker: optional upgrades, then cache/stopped-container
+# cleanup, then image retention, then container log truncation. Upgrades
+# run first so images they replace are pruned in the same run.
+run_docker_cleanup() {
+    local _B _A docker_root
+    if ! have_cmd docker || ! docker info >/dev/null 2>&1; then
+        echo "  (Docker not installed or daemon not reachable; skipping)"
+        return 0
+    fi
+    docker_root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
+    [ -d "$docker_root" ] || docker_root=/var/lib/docker
+    # Docker's own accounting, not filesystem free space: other sections
+    # (e.g. Resilio archives) free space on the same disk, sometimes with a
+    # delay, which free-space deltas would wrongly credit to Docker.
+    _B=$(docker_disk_bytes)
+    mapfile -t DOCKER_VOLUMES_UNUSED_BEFORE < <(docker volume ls -q --filter dangling=true 2>/dev/null || true)
+
+    if $UPGRADE_CONTAINERS; then
+        local -a running_before=() unhealthy_before=()
+        mapfile -t unhealthy_before < <( { docker ps --filter health=unhealthy --format '{{.Names}}'
+            docker ps --filter health=starting --format '{{.Names}}'; } 2>/dev/null || true)
+        mapfile -t running_before < <(docker ps --format '{{.Names}}' 2>/dev/null \
+            | grep -vxF -f <(printf '%s\n' "${unhealthy_before[@]}" | grep .) || true)
+        if [ "${#unhealthy_before[@]}" -gt 0 ] && [ -n "${unhealthy_before[0]}" ]; then
+            echo "    [!] not healthy before this run (unhealthy or stuck starting; not caused by it): ${unhealthy_before[*]}"
+        fi
+        echo " -- Docker container upgrades "
+        upgrade_docker_containers "$DRY_RUN"
+        if ! $DRY_RUN && [ "$DOCKER_UPGRADED_COUNT" -gt 0 ]; then
+            echo "  -- Verifying containers after upgrade "
+            verify_containers_running "${running_before[@]}"
+        fi
+    fi
+
+    echo " -- Docker stopped containers "
+    prune_stopped_docker_containers "$DRY_RUN"
+
+    echo " -- Docker build cache "
+    if $DRY_RUN; then
+        echo "    [dry-run] would run: docker builder prune -af, and truncate container json logs"
+    else
+        # Build cache only speeds up future `docker build` runs - it is never
+        # needed to run an existing image or container - and can silently
+        # grow to tens of GB (36GB+ on one host), so clearing it is safe.
+        docker builder prune -af 2>/dev/null || true
+    fi
+
+    echo " -- Docker image retention (max ${DOCKER_IMAGE_MAX_PER_REPO}/repo, ${DOCKER_IMAGE_UNUSED_BACKUPS} unused backup) "
+    prune_unused_docker_images "$PRUNE_DOCKER_IMAGES" "$DRY_RUN"
+
+    echo " -- Docker volumes (unused) "
+    handle_unused_docker_volumes "$PRUNE_DOCKER_VOLUMES" "$DRY_RUN"
+
+    if ! $DRY_RUN; then
+        find "$docker_root/containers" -name "*-json.log" -exec truncate -s 0 {} + 2>/dev/null || true
+    fi
+    _A=$(docker_disk_bytes)
+    report_freed "Docker" "$_A" "$_B"
 }
 
 report_freed() {
@@ -1105,17 +1938,30 @@ run_cleanup() {
         rm -f /var/lib/resilio-sync/sync.log /var/lib/resilio-sync/sync.log.*
         rm -rf /var/lib/resilio-sync/torrents/ /var/lib/resilio-sync/storage/
     fi
-    local -a RESILIO_SYNC_ROOTS=("/home" "/mnt" "/data" "/srv")
+    _A=$(free_space)
+    # /media is where removable/secondary data drives are auto-mounted
+    # (e.g. /media/data/sync/...); without it those archives were never seen.
+    local -a RESILIO_SYNC_ROOTS=("/home" "/mnt" "/media" "/data" "/srv")
+    local -a _archives=()
     for sync_root in "${RESILIO_SYNC_ROOTS[@]}"; do
+        [ -d "$sync_root" ] || continue
         # Resilio keeps a versioned-file backup per synced folder; naming
         # has varied across versions/platforms (".sync/Archive",
         # ".sync/archive", or a bare ".archive"), so match all of them.
-        [ -d "$sync_root" ] && find "$sync_root" -type d \
+        while IFS= read -r -d '' _dir; do
+            _archives+=("$_dir")
+        done < <(find "$sync_root" -type d \
             \( -ipath "*/.sync/archive" -o -iname ".archive" \) \
-            -exec rm -rf {} + 2>/dev/null || true
+            -prune -print0 2>/dev/null)
     done
-    _A=$(free_space)
-    report_freed "Resilio Sync archives" "$_B" "$_A"
+    # Archives often live on other filesystems than /, so free_space on /
+    # can't see what was reclaimed; size them up before deleting instead.
+    local _archive_bytes=0
+    if [ "${#_archives[@]}" -gt 0 ]; then
+        _archive_bytes=$(du -scb "${_archives[@]}" 2>/dev/null | awk 'END {print $1+0}')
+        rm -rf "${_archives[@]}" 2>/dev/null || true
+    fi
+    report_freed "Resilio Sync archives" "$_B" "$(( _A + _archive_bytes ))"
 
     echo " -- Systemd journal vacuum "
     _B=$(free_space /var/log)
@@ -1125,24 +1971,7 @@ run_cleanup() {
     report_freed "systemd journal" "$_B" "$_A"
 
     echo " -- Docker "
-    if [ -d "/var/lib/docker/" ]; then
-        _B=$(free_space /var/lib/docker)
-        docker system prune -f 2>/dev/null || true
-        # `docker system prune` only clears dangling build-cache entries and
-        # leaves cache still linked to existing images in place, which can
-        # silently grow to tens of GB (it did: 36GB+ on one host, stored as
-        # containerd overlayfs snapshots). That cache only speeds up future
-        # `docker build` runs - it is never required to run an existing
-        # image or container - so clearing all of it is always safe.
-        docker builder prune -af 2>/dev/null || true
-        # Always trims superseded image tags down to one backup per
-        # repository; --prune-docker-images additionally drops repositories
-        # with zero containers entirely (see prune_unused_docker_images).
-        prune_unused_docker_images "$PRUNE_DOCKER_IMAGES"
-        find /var/lib/docker/containers -name "*.log" -exec truncate -s 0 {} + 2>/dev/null || true
-        _A=$(free_space /var/lib/docker)
-        report_freed "Docker" "$_B" "$_A"
-    fi
+    run_docker_cleanup
 
     echo " -- Ollama - model blobs older than 90 days "
     if [ -d "/usr/share/ollama/.ollama/models/blobs/" ]; then
@@ -1416,12 +2245,29 @@ run_cleanup() {
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+run_docker_mode() {
+    local item
+    SUMMARY=()
+    echo "Running sys_cleanup.sh --docker-only at $(date)$($DRY_RUN && echo ' (dry run)')"
+    run_docker_cleanup
+    if [ "${#SUMMARY[@]}" -gt 0 ]; then
+        for item in "${SUMMARY[@]}"; do
+            printf "  %-36s  %s\n" "${item%%|*}" "${item##*|}"
+        done
+    fi
+    echo ""
+    docker system df 2>/dev/null || true
+}
+
 main() {
     parse_args "$@"
 
     case "$RUN_MODE" in
         cleanup)
             run_cleanup
+            ;;
+        docker)
+            run_docker_mode
             ;;
         backup|prune)
             run_backup_mode
