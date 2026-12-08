@@ -23,8 +23,8 @@ echo "
                             |_|                                             |___|
 
 
-Version:  0.1.20
-Last Updated:  9/13/2026
+Version:  0.1.24
+Last Updated:  12/8/2026
 
 What this does:
     Creates a GLOBAL Python3 Virtual Environment (I know you think that defeats the entire reason for an venv... it does not.
@@ -143,6 +143,10 @@ pip_install tld
 pip_install sympy
 pip_install beautifulsoup4
 pip_install bs4
+
+pip_install ping3
+pip_install maxminddb
+pip_install netaddr
 
 #--- Databases ----
 pip_install redis
