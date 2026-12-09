@@ -12,6 +12,15 @@
 # Written by Claude Opus 5.5 (claude-opus-5-5), an Anthropic AI model, at the
 # maintainer's request. Compatible with the stock macOS bash 3.2.
 #
+# v1.4.1 (2026-12-09) — revised by Antigravity (Gemini) at the maintainer's request:
+#   * setup_sudo() now acquires sudo for --only logs when /private/var/log/apache2 exists.
+#   * report_untouched() now pins the local Docker Unix socket via docker_local_endpoint.
+#   * Docker unused-image removal now removes tagged refs before untagged IDs.
+#   * External-volume Trash under --deep now runs even with --no-sudo (user-owned).
+#   * Added per-user single-run PID lock (/private/tmp/sys-cleanup-mac.<uid>.pid).
+#   * Added safe `uv cache prune`, additional modern Mac apps (Antigravity, Linear,
+#     Zed, Microsoft Teams new), and Colima/uv cache reporting.
+#
 # Usage:
 #   ./sys_cleanup_mac.sh --dry-run          # show what would be removed + sizes
 #   ./sys_cleanup_mac.sh                    # standard clean (asks once to confirm)
@@ -27,8 +36,8 @@
 # Grant your terminal "Full Disk Access" (System Settings > Privacy & Security)
 # to let it clean protected Safari and Trash locations.
 
-VERSION="1.4.0"
-UPDATED="2026-11-30"
+VERSION="1.4.1"
+UPDATED="2026-12-09"
 
 # Re-exec under bash if started as `sh script` or `zsh script`.
 if [ -z "${BASH_VERSION:-}" ]; then exec /bin/bash "$0" "$@"; fi
@@ -112,6 +121,8 @@ SKIP=""
 SUDO_OK=false
 SUDO_KEEPALIVE_PID=""
 CUR_SUDO=false
+LOCK_PIDFILE=""
+LOCK_OWNED=false
 HAS_FDA=false
 SECTION_KB=0
 # Byte-precise direct-deletion counters. Native-tool footprint deltas and
@@ -823,6 +834,10 @@ parse_args() {
 cleanup_on_exit() {
     local manifest
     [ -z "$SUDO_KEEPALIVE_PID" ] || kill "$SUDO_KEEPALIVE_PID" 2>/dev/null
+    if $LOCK_OWNED && [ -n "$LOCK_PIDFILE" ] && [ "$(cat "$LOCK_PIDFILE" 2>/dev/null)" = "$$" ]; then
+        rm -f -- "$LOCK_PIDFILE" 2>/dev/null
+        LOCK_OWNED=false
+    fi
     if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ]; then
         # Only our own private flat manifest directory; no recursive cleanup.
         for manifest in "$RUN_DIR"/paths.* "$RUN_DIR"/removed.* "$RUN_DIR"/preview.* "$RUN_DIR"/trim.* "$RUN_DIR/tool-output" "$RUN_DIR/query-error"; do
@@ -833,9 +848,26 @@ cleanup_on_exit() {
     return 0
 }
 
+acquire_lock() {
+    local existing_pid
+    LOCK_PIDFILE="/private/tmp/sys-cleanup-mac.$(id -u).pid"
+    if [ -f "$LOCK_PIDFILE" ] && [ ! -L "$LOCK_PIDFILE" ]; then
+        existing_pid=$(cat "$LOCK_PIDFILE" 2>/dev/null)
+        if [ -n "$existing_pid" ] && [ "$existing_pid" != "$$" ] && kill -0 "$existing_pid" 2>/dev/null \
+            && ps -p "$existing_pid" -o command= 2>/dev/null | grep -q 'sys_cleanup_mac\.sh'; then
+            err "Another sys_cleanup_mac.sh run is already active (PID $existing_pid)."
+            exit 1
+        fi
+    fi
+    if [ ! -L "$LOCK_PIDFILE" ] && printf '%s\n' "$$" > "$LOCK_PIDFILE" 2>/dev/null; then
+        LOCK_OWNED=true
+    fi
+}
+
 setup_sudo() {
     $NO_SUDO && return 0
-    section_enabled system || section_enabled temp || { $DEEP && section_enabled trash; } || return 0
+    section_enabled system || section_enabled temp || { $DEEP && section_enabled trash; } \
+        || { section_enabled logs && [ "${#SYSTEM_LOG_DIRS[@]}" -gt 0 ]; } || return 0
     if $DRY_RUN; then
         sudo -n true 2>/dev/null && SUDO_OK=true
         return 0
@@ -963,9 +995,11 @@ clean_packages() {
     if have pip3 && query_cache pip pip3 cache dir; then
         TOOL_WIPES=true run_tool "pip" "$QUERY_PATH" pip3 cache purge
     fi
-    # Even a configured clone/hardlink mode cannot prove older environments were
-    # not installed using symlinks. Automatic uv cache removal can break them.
-    have uv && info "uv cache preserved: existing environments may symlink into it"
+    # `uv cache prune` removes only unreachable cache entries while preserving
+    # files hardlinked/symlinked by active virtual environments.
+    if have uv && query_cache uv uv cache dir; then
+        run_tool "uv" "$QUERY_PATH" uv cache prune
+    fi
     if have conda; then
         run_tool "conda archive/index caches" "" conda clean --tarballs --index-cache -y
     fi
@@ -1134,23 +1168,31 @@ clean_docker() {
     # images labeled keep=true. Removed one by one (not `image prune -a`, which
     # would also delete those newer versions); `image rm` without -f refuses
     # anything still in use.
-    local images unused=0 target created size keep
+    local images unused=0 target created size keep item
+    local unused_tagged=() unused_untagged=()
     if images=$("${DOCKER_CMD[@]}" image ls --no-trunc --format '{{.ID}}|{{.Repository}}:{{.Tag}}|{{.CreatedSince}}|{{.Size}}'); then
         while IFS='|' read -r img_id ref created size; do
             [ -n "$img_id" ] || continue
             case " $used_ids " in *" $img_id "*) continue ;; esac
             keep=$("${DOCKER_CMD[@]}" image inspect --format '{{index .Config.Labels "keep"}}' "$img_id" 2>/dev/null)
             [ "$keep" != true ] || continue
-            # Untagged images are removed by ID; tagged ones by tag (an ID shared
-            # by several tags can't be removed without -f).
-            case "$ref" in *"<none>"*) target="$img_id"; ref="<untagged ${img_id#sha256:}>" ;; *) target="$ref" ;; esac
+            # Remove tagged refs before untagged IDs so multi-tagged images
+            # don't fail with "image is referenced in multiple repositories".
+            case "$ref" in
+                *"<none>"*) unused_untagged+=("$img_id|<untagged ${img_id#sha256:}>|$created|$size") ;;
+                *)          unused_tagged+=("$ref|$ref|$created|$size") ;;
+            esac
             unused=$((unused + 1))
+        done <<<"$images"
+        for item in "${unused_tagged[@]}" "${unused_untagged[@]}"; do
+            [ -n "$item" ] || continue
+            IFS='|' read -r target ref created size <<<"$item"
             if $DRY_RUN; then
                 info "Would remove unused image ${ref:0:60} (created $created, $size)"
             else
                 TOOL_DOMAIN=docker run_tool "Remove unused image ${ref:0:60} (created $created, $size)" "" "${DOCKER_CMD[@]}" image rm "$target"
             fi
-        done <<<"$images"
+        done
     else
         failure 'Cannot list Docker images'
     fi
@@ -1296,10 +1338,14 @@ APP_CACHES=(
     "Slack (App Store)|/Slack.app/Contents/MacOS/|@HOME/Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack|@e"
     "Discord|/Discord.app/Contents/MacOS/|@AS/discord|@e"
     "Microsoft Teams classic|/Microsoft Teams.app/|@AS/Microsoft/Teams|@e;tmp"
+    "Microsoft Teams|/Microsoft Teams.app/Contents/MacOS/|@HOME/Library/Containers/com.microsoft.teams2/Data/Library|Caches"
     "VS Code|/Visual Studio Code.app/Contents/MacOS/|@AS/Code|@e;CachedExtensionVSIXs;CachedProfilesData"
     "VS Code Insiders|/Visual Studio Code - Insiders.app/|@AS/Code - Insiders|@e;CachedExtensionVSIXs"
     "Cursor|/Cursor.app/Contents/MacOS/|@AS/Cursor|@e;CachedExtensionVSIXs;CachedProfilesData"
     "Windsurf|/Windsurf.app/Contents/MacOS/|@AS/Windsurf|@e;CachedExtensionVSIXs"
+    "Antigravity|/Antigravity.app/Contents/MacOS/|@AS/Antigravity|@e;CachedExtensionVSIXs;CachedProfilesData"
+    "Zed|/Zed.app/Contents/MacOS/|@HOME/Library/Caches|dev.zed.Zed"
+    "Linear|/Linear.app/Contents/MacOS/|@AS/Linear|@e"
     "Claude|/Claude.app/Contents/MacOS/|@AS/Claude|@e"
     "Notion|/Notion.app/Contents/MacOS/|@AS/Notion|@e"
     "Obsidian|/Obsidian.app/Contents/MacOS/|@AS/obsidian|@e"
@@ -1497,8 +1543,8 @@ clean_trash() {
     section_start "Trash"
     # Never fall back to Finder's all-volume empty-trash operation.
     clean_dir_contents "$CLEANUP_HOME/.Trash"
-    if $DEEP && $SUDO_OK; then
-        CUR_SUDO=true
+    if $DEEP; then
+        $SUDO_OK && CUR_SUDO=true
         local v
         for v in /Volumes/*/.Trashes/"$(id -u)"; do [ ! -d "$v" ] || clean_dir_contents "$v"; done
         CUR_SUDO=false
@@ -1581,6 +1627,8 @@ report_untouched() {
         "Maven repo|@HOME/.m2/repository"
         "Docker Desktop disk|@HOME/Library/Containers/com.docker.docker/Data/vms"
         "OrbStack data|@HOME/.orbstack"
+        "Colima data|@HOME/.colima"
+        "uv cache|@HOME/.cache/uv"
     )
     for entry in "${items[@]}"; do
         IFS='|' read -r label path <<<"$entry"
@@ -1591,9 +1639,9 @@ report_untouched() {
     done
     local snaps; snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -c 'com.apple')
     [ "${snaps:-0}" -gt 0 ] && info "Time Machine local snapshots: $snaps (only thinned with --thin-snapshots)"
-    if have docker && docker info >/dev/null 2>&1; then
+    if have docker && docker_local_endpoint >/dev/null 2>&1 && "${DOCKER_CMD[@]}" info >/dev/null 2>&1; then
         info "Docker usage after cleanup:"
-        docker system df 2>/dev/null | sed 's/^/      /'
+        "${DOCKER_CMD[@]}" system df 2>/dev/null | sed 's/^/      /'
     fi
     SECTION_KB=0
 }
@@ -1635,6 +1683,7 @@ main() {
     RUN_DIR=$(mktemp -d /private/tmp/sys-cleanup-mac.XXXXXXXX) || return 1
     trap cleanup_on_exit EXIT
     chmod 700 "$RUN_DIR" || return 1
+    acquire_lock
     USER_TEMP=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null)
     normalize_path "${USER_TEMP%/}"; USER_TEMP="$NORMALIZED_PATH"
     case "$USER_TEMP" in /private/var/folders/*/*/T) ;; *) USER_TEMP="" ;; esac
