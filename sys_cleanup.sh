@@ -2,6 +2,27 @@
 set -Eeuo pipefail
 
 # ---------------------------------------------------------------------------
+# v2.7.1 (2026-12-08) — revised by Antigravity (Gemini) at the maintainer's request.
+#
+# Changes in this revision:
+#   * Ollama blob cleanup now removes ONLY orphaned blobs not referenced by
+#     any manifest (instead of deleting blobs >90d old, which broke active
+#     models pulled >90d ago).
+#   * Watchtower standalone upgrades now pass DOCKER_API_VERSION, --network
+#     host, and a 3600s timeout (fixes Docker API 1.25 errors on modern daemons).
+#   * Catch-all /var/log cleanup now excludes /var/log/audit and binary login
+#     databases (lastlog, wtmp, btmp, faillog).
+#   * Fixed pipefail abort in Resilio archive du sizing on unreadable files.
+#   * Added non-blocking single-run PID lock (/run/sys_cleanup.pid) for
+#     cleanup and docker-only modes; moved require_root after parse_args so
+#     --help works without sudo.
+#   * Safe atomic self-update with bash -n syntax validation (no in-place
+#     truncation); fixed stale >10MiB messages to use LIVE_LOG_DELETE_MB.
+#   * Added DPkg::Lock::Timeout=300 to apt_opts, Proxmox kernel support
+#     (proxmox-kernel-*/pve-kernel-*) in old-kernel cleanup, Flatpak unused
+#     runtime cleanup, and uv/npm/yarn package-manager cache cleanup.
+#   * Removed outdated apt-key deprecation hint.
+#
 # v2.7.0 (2026-12-07) — revised by Claude Opus 5.5 at the maintainer's request.
 #
 # Changes in this revision:
@@ -90,8 +111,8 @@ set -Eeuo pipefail
 #     cleaned up.
 # ---------------------------------------------------------------------------
 
-VERSION="2.7.0"
-UPDATED="2026-12-07"
+VERSION="2.7.1"
+UPDATED="2026-12-08"
 
 echo "
  _____             _         _    _          _
@@ -220,6 +241,8 @@ SNAPSHOT_DIR_REAL=""
 INCOMPLETE_SNAPSHOT_DIR=""
 LOCK_FD=""
 LOCK_DIR_FALLBACK=""
+CLEANUP_PIDFILE="/run/sys_cleanup.pid"
+CLEANUP_LOCK_OWNED=false
 SUMMARY=()
 DOCKER_VOLUMES_UNUSED_BEFORE=()
 DOCKER_UPGRADED_COUNT=0
@@ -238,7 +261,16 @@ require_root() {
     fi
 }
 
-require_root
+acquire_cleanup_lock() {
+    local existing_pid
+    existing_pid=$(cat "$CLEANUP_PIDFILE" 2>/dev/null || true)
+    if [ -n "$existing_pid" ] && [ "$existing_pid" != "$$" ] && kill -0 "$existing_pid" 2>/dev/null \
+        && tr '\0' ' ' < "/proc/$existing_pid/cmdline" 2>/dev/null | grep -q 'sys_cleanup\.sh'; then
+        die "Another sys_cleanup.sh run is already active (PID $existing_pid)."
+    fi
+    echo "$$" > "$CLEANUP_PIDFILE"
+    CLEANUP_LOCK_OWNED=true
+}
 
 # ---------------------------------------------------------------------------
 # Generic helpers
@@ -429,6 +461,11 @@ cleanup_on_exit() {
         rmdir "$LOCK_DIR_FALLBACK" 2>/dev/null || true
         LOCK_DIR_FALLBACK=""
     fi
+
+    if $CLEANUP_LOCK_OWNED && [ "$(cat "$CLEANUP_PIDFILE" 2>/dev/null || true)" = "$$" ]; then
+        rm -f -- "$CLEANUP_PIDFILE" 2>/dev/null || true
+        CLEANUP_LOCK_OWNED=false
+    fi
 }
 
 on_error() {
@@ -461,7 +498,7 @@ delete_live_logs_over_limit() {
             rm -f -- "$log_path" 2>/dev/null || true
             if [ ! -e "$log_path" ]; then
                 LIVE_LOG_REMOVED_LAST=$(( LIVE_LOG_REMOVED_LAST + 1 ))
-                echo "    [>] removed live log >10MiB: $log_path"
+                echo "    [>] removed live log >${LIVE_LOG_DELETE_MB}MiB: $log_path"
             fi
         fi
     done
@@ -477,7 +514,7 @@ delete_live_logs_in_dir_over_limit() {
             rm -f -- "$log_path" 2>/dev/null || true
             if [ ! -e "$log_path" ]; then
                 LIVE_LOG_REMOVED_LAST=$(( LIVE_LOG_REMOVED_LAST + 1 ))
-                echo "    [>] removed live log >10MiB: $log_path"
+                echo "    [>] removed live log >${LIVE_LOG_DELETE_MB}MiB: $log_path"
             fi
         fi
     done < <(find "$dir" -maxdepth 1 -type f -print0 2>/dev/null)
@@ -522,13 +559,13 @@ trim_mailbox_to_limit() {
             new_size=$(stat -c '%s' "$mailbox_path" 2>/dev/null || echo 0)
             if [ "${new_size:-0}" -le "$LIVE_LOG_DELETE_BYTES" ]; then
                 MAILBOX_TRIMMED_LAST=1
-                echo "    [>] trimmed mailbox to newest full messages <=10MiB: $mailbox_path"
+                echo "    [>] trimmed mailbox to newest full messages <=${LIVE_LOG_DELETE_MB}MiB: $mailbox_path"
             fi
         fi
     elif tail -c "$LIVE_LOG_DELETE_BYTES" -- "$mailbox_path" > "$temp_file" \
         && cat -- "$temp_file" > "$mailbox_path"; then
         MAILBOX_TRIMMED_LAST=1
-        echo "    [>] byte-trimmed mailbox to newest 10MiB: $mailbox_path"
+        echo "    [>] byte-trimmed mailbox to newest ${LIVE_LOG_DELETE_MB}MiB: $mailbox_path"
     fi
 
     rm -f -- "$temp_file"
@@ -991,13 +1028,17 @@ upgrade_docker_containers() {
     done
 
     if [ "${#standalone_changed[@]}" -gt 0 ]; then
+        local docker_api
+        docker_api=$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null || echo "1.44")
         echo "    [>] recreating with $WATCHTOWER_IMAGE (run-once): ${standalone_changed[*]}"
-        if docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+        if timeout -k 60 3600 docker run --rm --network host \
+                -e DOCKER_API_VERSION="${docker_api:-1.44}" \
+                -v /var/run/docker.sock:/var/run/docker.sock \
                 "$WATCHTOWER_IMAGE" --run-once --no-pull \
                 --stop-timeout "${DOCKER_STOP_TIMEOUT}s" "${standalone_changed[@]}" 2>&1 | sed 's/^/        /'; then
             n_upgraded=$(( n_upgraded + ${#standalone_changed[@]} ))
         else
-            echo "    [!] watchtower failed; recreate these containers manually: ${standalone_changed[*]}"
+            echo "    [!] watchtower failed or timed out; recreate these containers manually: ${standalone_changed[*]}"
         fi
     fi
 
@@ -1695,6 +1736,7 @@ run_cleanup() {
     local _proc_comm _pip_home php_fpm
     local current_ver _kernel_pkgs _keep_versions _purge_pkgs
     local -a apt_opts=(
+        -o DPkg::Lock::Timeout=300
         -o Dpkg::Options::=--force-confdef
         -o Dpkg::Options::=--force-confold
     )
@@ -1892,14 +1934,16 @@ run_cleanup() {
 
     echo " -- Any other oversized log file under /var/log (catch-all, >${LIVE_LOG_DELETE_MB}MB) "
     # Curated sections above cover known services; this catches large log
-    # files from anything else installed on a given machine. /var/log/journal
-    # is excluded - those binary files are managed by journalctl's own vacuum
-    # above and must not be touched directly.
+    # files from anything else installed on a given machine. /var/log/journal,
+    # /var/log/audit, and binary login databases (lastlog, wtmp, btmp, faillog)
+    # are excluded so they are never corrupted or deleted.
     while IFS= read -r -d '' log_path; do
         rm -f -- "$log_path" 2>/dev/null || true
         [ -e "$log_path" ] || echo "    [>] removed oversized log file: $log_path"
-    done < <(find /var/log -xdev -path '/var/log/journal' -prune -o \
-        -type f -size "+${LIVE_LOG_DELETE_MB}M" -print0 2>/dev/null)
+    done < <(find /var/log -xdev \
+        \( -path '/var/log/journal' -o -path '/var/log/audit' \) -prune -o \
+        -type f ! -name 'lastlog' ! -name 'wtmp' ! -name 'btmp' ! -name 'faillog' \
+        -size "+${LIVE_LOG_DELETE_MB}M" -print0 2>/dev/null)
 
     echo " -- Misc "
     rm -f /var/log/update_core.log /var/log/update_ubuntu.log
@@ -1958,7 +2002,7 @@ run_cleanup() {
     # can't see what was reclaimed; size them up before deleting instead.
     local _archive_bytes=0
     if [ "${#_archives[@]}" -gt 0 ]; then
-        _archive_bytes=$(du -scb "${_archives[@]}" 2>/dev/null | awk 'END {print $1+0}')
+        _archive_bytes=$({ du -scb "${_archives[@]}" 2>/dev/null || true; } | awk 'END {print $1+0}')
         rm -rf "${_archives[@]}" 2>/dev/null || true
     fi
     report_freed "Resilio Sync archives" "$_B" "$(( _A + _archive_bytes ))"
@@ -1973,24 +2017,43 @@ run_cleanup() {
     echo " -- Docker "
     run_docker_cleanup
 
-    echo " -- Ollama - model blobs older than 90 days "
-    if [ -d "/usr/share/ollama/.ollama/models/blobs/" ]; then
+    echo " -- Ollama - orphaned model blobs (unreferenced by manifests) "
+    if [ -d "/usr/share/ollama/.ollama/models/blobs" ] && [ -d "/usr/share/ollama/.ollama/models/manifests" ]; then
         _B=$(free_space /usr/share/ollama)
-        find "/usr/share/ollama/.ollama/models/blobs" -type f -mtime +90 -delete 2>/dev/null || true
+        local _ollama_refs _ollama_blob _ollama_bn _ollama_removed=0
+        _ollama_refs=$(mktemp /tmp/sys_cleanup_ollama_refs.XXXXXX 2>/dev/null || true)
+        if [ -n "${_ollama_refs:-}" ]; then
+            grep -rhoE 'sha256:[0-9a-f]{64}' /usr/share/ollama/.ollama/models/manifests 2>/dev/null \
+                | tr ':' '-' | sort -u > "$_ollama_refs" || true
+            if [ -s "$_ollama_refs" ]; then
+                while IFS= read -r -d '' _ollama_blob; do
+                    _ollama_bn="$(basename -- "$_ollama_blob")"
+                    if ! grep -qxF -- "$_ollama_bn" "$_ollama_refs"; then
+                        if rm -f -- "$_ollama_blob" 2>/dev/null; then
+                            _ollama_removed=$(( _ollama_removed + 1 ))
+                        fi
+                    fi
+                done < <(find /usr/share/ollama/.ollama/models/blobs -maxdepth 1 -type f -name 'sha256-*' -print0 2>/dev/null)
+            fi
+            rm -f -- "$_ollama_refs"
+        fi
         _A=$(free_space /usr/share/ollama)
-        report_freed "Ollama model blobs (>90 days)" "$_B" "$_A"
+        report_freed "Ollama orphaned blobs" "$_B" "$_A"
+        [ "$_ollama_removed" -gt 0 ] && echo "  (removed $_ollama_removed unreferenced Ollama blob(s))"
     fi
 
-    echo " -- Python cache "
+    echo " -- Package-manager caches (pip, uv, npm, yarn) "
     _B=$(free_space)
     # /root/.local/lib holds root's `pip install --user` site-packages —
     # installed software, not cache — and must never be deleted here.
-    rm -rf /root/.cache/pip/
+    rm -rf /root/.cache/pip/ /root/.cache/uv/ /root/.npm/_cacache/ /root/.cache/yarn/
     for _pip_home in /home/*/; do
-        rm -rf "${_pip_home}.cache/pip/"
+        [ -d "$_pip_home" ] || continue
+        rm -rf "${_pip_home}.cache/pip/" "${_pip_home}.cache/uv/" \
+               "${_pip_home}.npm/_cacache/" "${_pip_home}.cache/yarn/"
     done
     _A=$(free_space)
-    report_freed "Python pip cache" "$_B" "$_A"
+    report_freed "Package-manager caches" "$_B" "$_A"
 
     echo " -- Crash dumps "
     _B=$(free_space /var)
@@ -2003,7 +2066,7 @@ run_cleanup() {
     _A=$(free_space /var)
     report_freed "Crash dumps" "$_B" "$_A"
 
-    echo " -- Snap - remove old disabled revisions "
+    echo " -- Snap / Flatpak - remove old revisions & unused runtimes "
     _B=$(free_space)
     if have_cmd snap; then
         snap list --all 2>/dev/null | awk '/disabled/{print $1, $3}' | \
@@ -2011,8 +2074,11 @@ run_cleanup() {
                 snap remove "$snapname" --revision="$revision" 2>/dev/null || true
             done
     fi
+    if have_cmd flatpak; then
+        flatpak uninstall --unused -y --noninteractive >/dev/null 2>&1 || true
+    fi
     _A=$(free_space)
-    report_freed "Snap old revisions" "$_B" "$_A"
+    report_freed "Snap / Flatpak unused" "$_B" "$_A"
 
     echo " -- Deleted-but-held-open log files under /var/log: truncate via /proc/<pid>/fd "
     _B=$(free_space)
@@ -2106,10 +2172,10 @@ run_cleanup() {
     current_ver=$(printf '%s\n' "$current" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+' || true)
 
     # Every versioned kernel package in any dpkg state — installed (ii) and
-    # removed-but-config-remains (rc) leftovers, including the
-    # linux-image-unsigned-* names the old linux-image-[0-9]* glob missed.
+    # removed-but-config-remains (rc) leftovers, including unsigned images
+    # and Proxmox VE kernels (proxmox-kernel-* / pve-kernel-*).
     _kernel_pkgs=$(dpkg -l 2>/dev/null \
-        | awk '/^(ii|rc)/ && $2 ~ /^linux-(image|image-unsigned|modules|modules-extra|headers)-[0-9]/ {print $2}') || true
+        | awk '/^(ii|rc)/ && $2 ~ /^(linux-(image|image-unsigned|modules|modules-extra|headers)|proxmox-kernel|pve-kernel)-[0-9]/ {print $2}') || true
 
     if [ -z "$_kernel_pkgs" ]; then
         echo "  No versioned kernel packages found; skipping kernel cleanup."
@@ -2222,20 +2288,21 @@ run_cleanup() {
 
     echo " -- Self-update "
     if $ENABLE_SELF_UPDATE; then
-        wget -q "$SELF_UPDATE_URL" -O "$SCRIPT_PATH" \
-            && chmod u+x "$SCRIPT_PATH" \
-            && echo "Script updated at $SCRIPT_PATH" \
-            || echo "Script self-update failed - check network connectivity"
+        if wget -q -T 30 "$SELF_UPDATE_URL" -O "$SCRIPT_PATH.tmp" \
+            && bash -n "$SCRIPT_PATH.tmp" \
+            && chmod u+x "$SCRIPT_PATH.tmp" \
+            && mv -f -- "$SCRIPT_PATH.tmp" "$SCRIPT_PATH"; then
+            echo "Script updated at $SCRIPT_PATH"
+        else
+            rm -f -- "$SCRIPT_PATH.tmp"
+            echo "Script self-update failed (download or syntax check) - keeping current version"
+        fi
     else
         echo "Self-update disabled. Re-enable ENABLE_SELF_UPDATE=true only if you control the source URL."
     fi
 
     echo ""
     echo "DONE!"
-    echo ""
-    echo "#--- DEPRECATION NOTE ----"
-    echo "If you get 'DEPRECATION section in apt-key(8)' run:"
-    echo "  cd /etc/apt && cp trusted.gpg trusted.gpg.d"
     echo ""
 
     df -h
@@ -2261,12 +2328,15 @@ run_docker_mode() {
 
 main() {
     parse_args "$@"
+    require_root
 
     case "$RUN_MODE" in
         cleanup)
+            acquire_cleanup_lock
             run_cleanup
             ;;
         docker)
+            acquire_cleanup_lock
             run_docker_mode
             ;;
         backup|prune)
