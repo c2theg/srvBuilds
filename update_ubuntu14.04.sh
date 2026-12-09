@@ -19,10 +19,11 @@ echo "Running update_ubuntu14.04.sh at $now
                             |_|                                             |___|
 
 
-Version:  2.7.3
-Last Updated:  11/23/2026
-Updated by:  Claude (Opus 5.5)
-    boot guard (GRUB_DEFAULT=saved pinned to the last kernel that booted + panic=10; a new kernel gets one grub-reboot trial boot - promoted if it boots with its DKMS drivers, marked bad and never retried if it panics; missing initramfs rebuilt before arming; only on plain ext2-4 /boot where GRUB can clear the one-shot), kernel vs. DKMS safety net (a new kernel whose DKMS driver - e.g. NVIDIA 590 on the 7.0 HWE kernel - fails to build is purged with the metapackages that pulled it in, so dpkg stops failing every run and the half-installed kernel can never become the boot default; metapackages auto-reinstall once the driver or kernel candidate changes), pip upgraded in the vLLM venv before the vLLM update (every run), clear message when the torch pin keeps vLLM at its current version, weekly cron now runs /home/ubuntu/update_core.sh Saturdays 04:00 + at boot (Debian/Ubuntu with cron installed; falls back to this script if missing), hang protection (single-run PID lock, 8h cap per cron run, curl + per-command timeouts, dpkg --configure -a before upgrading), CA trust-store cleanup (upgrade ca-certificates/libnss3/ca-certificates-java, distrust every root on Mozilla's CCADB removed-CA list plus blocked names - default emSign/eMudhra - and /etc/ca-certificates/distrust.local, rebuild Java cacerts, keytool-remove blocked aliases from every JDK, verify the bundle by decoding each cert), rotated vendor apt key auto-refresh (fixes HashiCorp NO_PUBKEY FC9CA96ACA026560: re-fetches the current key into the repo's signed-by keyring, verifies, restores on failure) + HashiCorp repo key scoping, pnpm install/update (alongside npm), llama.cpp update (git commit check run as checkout owner + rebuild / Homebrew) and vLLM update (pip, same interpreter) when already installed, fwupd installed automatically if missing; firmware check now runs fwupdmgr refresh + get-updates with output shown, then asks before fwupdmgr update, Proxmox VE support (enterprise/Ceph repo 401 fix, pve-kernel reboot detection, guarded release-upgrade with pveXtoY checklist pointer), tmux installed automatically, container image updates restricted to the 04:00-09:00 maintenance window, cron-safe non-interactive apt (confold + lock timeout), self-update syntax validation, reboot-required notice, Raspberry Pi firmware/EEPROM support, Ollama model digest verification, Docker image auto-update with compose recreation, thermald + NUC detection, ClamAV engine upgrades
+Version:  2.7.4
+Last Updated:  12/08/2026
+Updated by:  Antigravity (Gemini)
+    Proxmox VE 9 deb822 (.sources) enterprise/Ceph repo disabling + proxmox-kernel-* reboot detection, Saturday 02:00 crontab check with automatic cron restart, self-update cmp check (no redundant re-exec/double banner), pre-upgrade /boot & / disk space guard, SNMP installed-only --only-upgrade fix, scope_repo_key backup moved out of sources.list.d, 2x faster CA store scanning (single openssl call per cert), llama.cpp /opt/llama.cpp + CMakeCache preservation + /usr/local/bin reinstall, uv/Homebrew/Tailscale coverage, Docker daemon check + Watchtower cron timeout, Boot guard single-quote & recovery-entry fixes, Debian .sources + trixie->forky upgrade support, safe space-handling in find/venv/keystore loops, fwupdmgr update timeout.
+    (Previously in 2.7.3: boot guard, kernel vs. DKMS safety net, vLLM pip upgrade, hang protection, CA trust-store cleanup, rotated vendor apt key auto-refresh, pnpm/llama.cpp/vLLM updates, fwupd, Proxmox VE support, tmux, Docker one-shot Watchtower, Ollama digest verification, ClamAV/rkhunter/maldet)
 
 This supports ( ignore the file name - it's a legacy name 🫤 ):
     Ubuntu versions 20.04 - 26.04+, DGX Spark / GB10
@@ -96,19 +97,23 @@ aptg() {
 # --- never overwrite the running script's file in place, or bash   ---
 # --- will read corrupted/misaligned content mid-execution)         ---
 SELF="$(readlink -f "$0" 2>/dev/null)"
-if [ -f "$SELF" ]; then
-    curl -fsSL -o "$SELF.tmp" \
-        "https://raw.githubusercontent.com/c2theg/srvBuilds/master/update_ubuntu14.04.sh" \
-        && bash -n "$SELF.tmp" \
-        && chmod u+x "$SELF.tmp" \
-        && mv "$SELF.tmp" "$SELF" \
-        || { echo "WARNING: self-update failed download or syntax validation. Keeping current version."; rm -f "$SELF.tmp"; }
-    # The running shell still holds the OLD script; restart into the freshly
-    # downloaded one so fixes take effect on this run, not the next. The env
-    # guard prevents a re-exec loop.
-    if [ -z "${UPDATE_UBUNTU_REEXEC:-}" ]; then
-        export UPDATE_UBUNTU_REEXEC=1
-        exec bash "$SELF" "$@"
+SCRIPT_DIR="$(dirname "${SELF:-/root/update_ubuntu14.04.sh}")"
+[ -w "$SCRIPT_DIR" ] || SCRIPT_DIR=/root
+if [ -f "$SELF" ] && [ -z "${UPDATE_UBUNTU_REEXEC:-}" ]; then
+    if curl -fsSL -o "$SELF.tmp" \
+            "https://raw.githubusercontent.com/c2theg/srvBuilds/master/update_ubuntu14.04.sh" \
+        && bash -n "$SELF.tmp"; then
+        if cmp -s "$SELF" "$SELF.tmp"; then
+            rm -f "$SELF.tmp"
+        else
+            chmod u+x "$SELF.tmp" && mv "$SELF.tmp" "$SELF"
+            echo "Self-updated $SELF; restarting into the new version..."
+            export UPDATE_UBUNTU_REEXEC=1
+            exec bash "$SELF" "$@"
+        fi
+    else
+        echo "WARNING: self-update failed download or syntax validation. Keeping current version."
+        rm -f "$SELF.tmp"
     fi
 fi
 
@@ -191,10 +196,28 @@ if [ "$is_pve" = "yes" ]; then
         pve_has_subscription="yes"
     fi
     if [ "$pve_has_subscription" = "no" ]; then
+        pve_disable_repo() {
+            local f="$1"
+            case "$f" in
+                *.sources)
+                    grep -qiE '^[[:space:]]*Enabled:[[:space:]]*no([[:space:]]|$)' "$f" && return 1
+                    if grep -qiE '^[[:space:]]*Enabled:' "$f"; then
+                        sed -i -E 's/^[[:space:]]*Enabled:.*/Enabled: no/I' "$f"
+                    else
+                        echo "Enabled: no" >> "$f"
+                    fi
+                    return 0 ;;
+                *)
+                    grep -qE '^[[:space:]]*deb(-src)?[[:space:]]' "$f" || return 1
+                    sed -i -E 's/^([[:space:]]*)(deb(-src)?[[:space:]])/\1#\2/' "$f"
+                    return 0 ;;
+            esac
+        }
         for ent in /etc/apt/sources.list.d/pve-enterprise.list /etc/apt/sources.list.d/pve-enterprise.sources; do
             if [ -f "$ent" ] && grep -q '^[^#].*enterprise\.proxmox\.com' "$ent" 2>/dev/null; then
-                echo "No active Proxmox subscription: disabling $ent (would 401-block apt update)"
-                sed -i 's/^deb/#deb/' "$ent"
+                if pve_disable_repo "$ent"; then
+                    echo "No active Proxmox subscription: disabled $ent (would 401-block apt update)"
+                fi
             fi
         done
         if ! grep -rq 'pve-no-subscription' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
@@ -202,15 +225,17 @@ if [ "$is_pve" = "yes" ]; then
             echo "Added pve-no-subscription repo ($pve_codename)."
         fi
         # Ceph enterprise repo: the no-subscription URL needs the Ceph release
-        # name (quincy/reef/...), not the Debian codename, so it can't be
+        # name (quincy/reef/squid/...), not the Debian codename, so it can't be
         # inferred safely here - disable it and let the admin add the correct
         # 'pveceph repoinfo'-listed no-subscription line if Ceph is in use.
-        for ceph_ent in /etc/apt/sources.list.d/ceph.list /etc/apt/sources.list.d/*ceph*.list; do
+        for ceph_ent in /etc/apt/sources.list.d/ceph.list /etc/apt/sources.list.d/*ceph*.list \
+                        /etc/apt/sources.list.d/ceph.sources /etc/apt/sources.list.d/*ceph*.sources; do
             if [ -f "$ceph_ent" ] && grep -q '^[^#].*enterprise\.proxmox\.com/debian/ceph' "$ceph_ent" 2>/dev/null; then
-                echo "No active Proxmox subscription: disabling $ceph_ent"
-                echo "  If this node uses Ceph, add the matching no-subscription repo:"
-                echo "  see 'pveceph repoinfo' or https://pve.proxmox.com/wiki/Package_Repositories"
-                sed -i 's/^deb/#deb/' "$ceph_ent"
+                if pve_disable_repo "$ceph_ent"; then
+                    echo "No active Proxmox subscription: disabled $ceph_ent"
+                    echo "  If this node uses Ceph, add the matching no-subscription repo:"
+                    echo "  see 'pveceph repoinfo' or https://pve.proxmox.com/wiki/Package_Repositories"
+                fi
             fi
         done
     else
@@ -262,7 +287,7 @@ fi
 # Backups go to /var/backups/apt-sources: apt warns ("invalid filename extension")
 # about any unrecognised file left in sources.list.d. Move older in-place ones there.
 mkdir -p /var/backups/apt-sources
-for b in /etc/apt/sources.list.d/*.bak-malformed; do
+for b in /etc/apt/sources.list.d/*.bak-malformed /etc/apt/sources.list.d/*.bak; do
     [ -f "$b" ] && mv -f "$b" /var/backups/apt-sources/ && echo "Moved $b to /var/backups/apt-sources/"
 done
 for f in /etc/apt/sources.list.d/*.sources; do
@@ -302,7 +327,8 @@ scope_repo_key() {  # scope_repo_key <name> <host-regex> <key-url-or-"">
             fi
             rm -f "$tmp"
         fi
-        cp -p "$f" "$f.bak"
+        bk="/var/backups/apt-sources/$(basename "$f").bak"
+        cp -p "$f" "$bk"
         case "$f" in
             *.sources) sed -i -E "/^URIs:.*$host/a Signed-By: $keyring" "$f" ;;
             *) sed -i -E "/^[[:space:]]*deb(-src)?[[:space:]]/{
@@ -311,11 +337,11 @@ scope_repo_key() {  # scope_repo_key <name> <host-regex> <key-url-or-"">
                 }" "$f" ;;
         esac
         if apt_update_verifies; then
-            echo "Scoped $name repo key with signed-by in $f (backup: $f.bak)."
+            echo "Scoped $name repo key with signed-by in $f (backup: $bk)."
             changed=1
         else
             echo "WARNING: apt could not verify $name after adding signed-by; restoring $f."
-            mv -f "$f.bak" "$f"
+            mv -f "$bk" "$f"
         fi
     done
     # Drop the now-redundant global copy of the same key (moved aside, restored on failure)
@@ -504,6 +530,21 @@ kernel_dkms_retry() {
     fi
 }
 
+# --- Pre-upgrade disk space check (/ and /boot) ---
+# A full /boot (from accumulated old kernels) causes initramfs/dpkg failures
+# mid-upgrade. Clear old kernels early when /boot is tight.
+for fs_chk in /boot /; do
+    mountpoint -q "$fs_chk" 2>/dev/null || [ "$fs_chk" = "/" ] || continue
+    fs_avail_mb="$(df -Pm "$fs_chk" 2>/dev/null | awk 'NR==2{print $4}')"
+    fs_pct="$(df -Pm "$fs_chk" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$5); print $5}')"
+    if [ "$fs_chk" = "/boot" ] && [ -n "$fs_avail_mb" ] && { [ "$fs_avail_mb" -lt 150 ] || [ "${fs_pct:-0}" -ge 85 ]; }; then
+        echo "WARNING: /boot is low on space (${fs_avail_mb} MiB free, ${fs_pct}% used); running autoremove before upgrading."
+        aptg autoremove -y || true
+    elif [ "$fs_chk" = "/" ] && [ -n "$fs_avail_mb" ] && [ "$fs_avail_mb" -lt 1024 ]; then
+        echo "WARNING: / is critically low on space (${fs_avail_mb} MiB free, ${fs_pct}% used); upgrades may fail."
+    fi
+done
+
 # --- System update ---
 # Finish any dpkg work an earlier run left half-done (e.g. killed by the cron
 # time limit, or by a power cut). Otherwise apt refuses to upgrade anything
@@ -609,6 +650,13 @@ fi
 } | sed '/^[[:space:]]*$/d' > "$ca_block_names"
 echo "CA blocklist: $(wc -l < "$ca_block_fps") fingerprints, names: $(tr '\n' ' ' < "$ca_block_names")"
 ca_fp() { openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//; s/://g' | tr 'a-f' 'A-F'; }
+# Single openssl invocation returning "<SHA256_UPPER>\t<subject>" (2x fewer spawns)
+ca_fp_subj() {
+    openssl x509 -in "$1" -noout -fingerprint -sha256 -subject 2>/dev/null | awk '
+        /Fingerprint=/ { sub(/^.*=/, ""); gsub(/:/, ""); fp = toupper($0) }
+        /^subject=/    { sub(/^subject=/, ""); subj = $0 }
+        END { printf "%s\t%s\n", fp, subj }'
+}
 ca_is_blocked() {  # ca_is_blocked <sha256-hex> <names/subject text>
     [ -n "$1" ] && grep -qxF "$1" "$ca_block_fps" && return 0
     [ -s "$ca_block_names" ] && printf '%s\n' "$2" | grep -qiF -f "$ca_block_names"
@@ -618,13 +666,16 @@ if command -v openssl >/dev/null 2>&1 && [ -f /etc/ca-certificates.conf ]; then
     while IFS= read -r ca_line; do
         case "$ca_line" in ""|\#*|!*) printf '%s\n' "$ca_line"; continue ;; esac
         ca_crt="/usr/share/ca-certificates/$ca_line"
-        if [ -f "$ca_crt" ] && ca_is_blocked "$(ca_fp "$ca_crt")" "$ca_line $(openssl x509 -in "$ca_crt" -noout -subject 2>/dev/null)"; then
-            printf '!%s\n' "$ca_line"
-            echo "Distrusting CA: $ca_line" >&2
-            ca_removed=$((ca_removed + 1))
-        else
-            printf '%s\n' "$ca_line"
+        if [ -f "$ca_crt" ]; then
+            IFS="$(printf '\t')" read -r _fp _subj < <(ca_fp_subj "$ca_crt")
+            if ca_is_blocked "$_fp" "$ca_line $_subj"; then
+                printf '!%s\n' "$ca_line"
+                echo "Distrusting CA: $ca_line" >&2
+                ca_removed=$((ca_removed + 1))
+                continue
+            fi
         fi
+        printf '%s\n' "$ca_line"
     done < /etc/ca-certificates.conf > "$ca_conf_new"
     if [ "$ca_removed" -gt 0 ]; then
         cp -p /etc/ca-certificates.conf "/var/backups/ca-certificates.conf.bak-$(date +%Y%m%d%H%M%S)"
@@ -634,7 +685,8 @@ if command -v openssl >/dev/null 2>&1 && [ -f /etc/ca-certificates.conf ]; then
     rm -f "$ca_conf_new"
     # Locally added CAs are always trusted (not listed in ca-certificates.conf)
     find /usr/local/share/ca-certificates -type f -name '*.crt' 2>/dev/null | while IFS= read -r ca_crt; do
-        if ca_is_blocked "$(ca_fp "$ca_crt")" "$(basename "$ca_crt") $(openssl x509 -in "$ca_crt" -noout -subject 2>/dev/null)"; then
+        IFS="$(printf '\t')" read -r _fp _subj < <(ca_fp_subj "$ca_crt")
+        if ca_is_blocked "$_fp" "$(basename "$ca_crt") $_subj"; then
             mv -f "$ca_crt" /var/backups/ca-distrusted/ && echo "Removed locally added CA: $ca_crt (moved to /var/backups/ca-distrusted/)"
         fi
     done
@@ -659,9 +711,7 @@ fi
 # Java: remove blocked roots from every JDK cacerts (bundled JDK stores aren't
 # fed from the system store). Debian JDKs symlink theirs to $java_store; readlink
 # -f + sort -u makes sure each real file is processed once.
-for ks in $( { [ -f "$java_store" ] && echo "$java_store"
-               find /usr/lib/jvm /opt /usr/local -path '*/lib/security/cacerts' 2>/dev/null; } \
-             | xargs -r -n1 readlink -f 2>/dev/null | sort -u ); do
+while IFS= read -r ks; do
     [ -f "$ks" ] || continue
     kt="$(dirname "$(dirname "$(dirname "$ks")")")/bin/keytool"   # <jdk>/lib/security/cacerts -> <jdk>/bin/keytool
     [ -x "$kt" ] || kt="$(command -v keytool || true)"
@@ -686,7 +736,9 @@ for ks in $( { [ -f "$java_store" ] && echo "$java_store"
     done <<EOF
 $ks_list
 EOF
-done
+done < <( { [ -f "$java_store" ] && echo "$java_store"
+            find /usr/lib/jvm /opt /usr/local -path '*/lib/security/cacerts' 2>/dev/null; } \
+          | while IFS= read -r p; do readlink -f "$p" 2>/dev/null; done | sort -u )
 # Verify: decode every cert in the system bundle and check it against the blocklist
 if command -v openssl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
     ca_tmp="$(mktemp -d)"
@@ -696,8 +748,8 @@ if command -v openssl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt
     for ca_crt in "$ca_tmp"/c*.pem; do
         [ -f "$ca_crt" ] || continue
         ca_total=$((ca_total + 1))
-        ca_subj="$(openssl x509 -in "$ca_crt" -noout -subject 2>/dev/null)"
-        if ca_is_blocked "$(ca_fp "$ca_crt")" "$ca_subj"; then
+        IFS="$(printf '\t')" read -r _fp ca_subj < <(ca_fp_subj "$ca_crt")
+        if ca_is_blocked "$_fp" "$ca_subj"; then
             echo "WARNING: blocked CA is STILL trusted: $ca_subj"
             ca_left=$((ca_left + 1))
         fi
@@ -714,14 +766,27 @@ aptg autoremove -y
 # --- Python PIP (only if already installed) ---
 if command -v pip >/dev/null 2>&1; then
     echo "pip detected: $(pip --version)"
-    curl -fsSL -o "install_common_python3_venv.sh" \
+    curl -fsSL -o "$SCRIPT_DIR/install_common_python3_venv.sh" \
         "https://raw.githubusercontent.com/c2theg/srvBuilds/refs/heads/master/install_common_python3_venv.sh" \
-        && chmod u+x install_common_python3_venv.sh
-    curl -fsSL -o "install_ai_python3_venv.sh" \
+        && chmod u+x "$SCRIPT_DIR/install_common_python3_venv.sh"
+    curl -fsSL -o "$SCRIPT_DIR/install_ai_python3_venv.sh" \
         "https://raw.githubusercontent.com/c2theg/srvBuilds/refs/heads/master/install_ai_python3_venv.sh" \
-        && chmod u+x install_ai_python3_venv.sh
+        && chmod u+x "$SCRIPT_DIR/install_ai_python3_venv.sh"
 else
     echo "pip not found. Skipping."
+fi
+
+# --- uv (Astral Python package manager, only update if already installed) ---
+uv_bin="$(command -v uv || true)"
+[ -z "$uv_bin" ] && [ -x /root/.local/bin/uv ] && uv_bin=/root/.local/bin/uv
+if [ -n "$uv_bin" ]; then
+    echo "uv detected: $("$uv_bin" --version 2>/dev/null)"
+    uv_owner="$(stat -c %U "$uv_bin" 2>/dev/null || echo root)"
+    if [ "$uv_owner" != "root" ]; then
+        sudo -H -u "$uv_owner" timeout 300 "$uv_bin" self update 2>/dev/null || true
+    else
+        timeout 300 "$uv_bin" self update 2>/dev/null || true
+    fi
 fi
 
 # --- Node.js (only upgrade if already installed) ---
@@ -766,9 +831,12 @@ fi
 # --- Docker (one-shot: update images and recreate running containers) ---
 if command -v docker >/dev/null 2>&1; then
     echo "Docker detected: $(docker --version)"
-    curl -fsSL -o "update_docker_image.sh" \
+    curl -fsSL -o "$SCRIPT_DIR/update_docker_image.sh" \
         "https://raw.githubusercontent.com/c2theg/srvBuilds/refs/heads/master/update_docker_image.sh" \
-        && chmod u+x update_docker_image.sh
+        && chmod u+x "$SCRIPT_DIR/update_docker_image.sh"
+    if ! docker info >/dev/null 2>&1; then
+        echo "Docker daemon is not running; skipping container image updates."
+    else
     # Remove the background Watchtower daemon if an earlier script version
     # deployed one (replaced by the one-shot pass below)
     if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q '^watchtower$'; then
@@ -810,9 +878,10 @@ if command -v docker >/dev/null 2>&1; then
     # trigger is running this script itself.
     # The entry is rewritten (old watchtower lines filtered out) each run so
     # fixes to the command line propagate to already-deployed machines.
-    wt_cron="15 4-8 * * * docker run --rm --network host -e DOCKER_API_VERSION=\$(docker version --format '{{.Server.APIVersion}}') -v /var/run/docker.sock:/var/run/docker.sock nickfedor/watchtower --run-once --cleanup >> /var/log/container_updates.log 2>&1"
+    wt_cron="15 4-8 * * * timeout -k 60 3600 docker run --rm --network host -e DOCKER_API_VERSION=\$(docker version --format '{{.Server.APIVersion}}') -v /var/run/docker.sock:/var/run/docker.sock nickfedor/watchtower --run-once --cleanup >> /var/log/container_updates.log 2>&1"
     (crontab -u root -l 2>/dev/null | grep -v -e "containrrr/watchtower" -e "nickfedor/watchtower"; echo "$wt_cron") | crontab -u root -
     echo "Container-update cron entry installed/refreshed (runs 04:15-08:15)."
+    fi
 else
     echo "Docker not found. Skipping."
 fi
@@ -888,7 +957,8 @@ fi
 if command -v snmpd >/dev/null 2>&1 || dpkg -s snmpd >/dev/null 2>&1 || command -v snmpget >/dev/null 2>&1; then
     snmp_before="$(dpkg-query -W -f='${Version}' snmpd 2>/dev/null)"
     echo "SNMP detected: snmpd ${snmp_before:-not packaged} / $(snmpget --version 2>&1 | head -n1)"
-    aptg install --only-upgrade -y snmp snmpd libsnmp-base libsnmp40 libsnmp40t64 >/dev/null 2>&1 || true
+    snmp_pkgs="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' snmp snmpd libsnmp-base libsnmp40 libsnmp40t64 2>/dev/null | awk '$1 == "ii" {print $2}')"
+    [ -n "$snmp_pkgs" ] && aptg install --only-upgrade -y $snmp_pkgs >/dev/null 2>&1 || true
     snmp_after="$(dpkg-query -W -f='${Version}' snmpd 2>/dev/null)"
     # MIB definitions (non-free snmp-mibs-downloader): refresh only if present
     if command -v download-mibs >/dev/null 2>&1; then
@@ -1058,11 +1128,8 @@ if [ "$(systemd-detect-virt 2>/dev/null || echo none)" = "none" ]; then
     fi
 
     # Platform firmware (BIOS/UEFI, EC, SSD, docks, etc.) via fwupd + LVFS.
-    # Firmware flashes are lower-level and riskier than a package upgrade
-    # (a failed/interrupted flash can brick the device), so this only lists
-    # what's available and asks before applying - default is No, and it
-    # never prompts from a non-interactive (cron) run.
-    # FW_AUTO_UPDATE=false disables unattended flashing (default: apply).
+    # Interactively prompts [Y/n] with a 120s timeout; in non-interactive (cron)
+    # runs, applies automatically unless FW_AUTO_UPDATE=false is set.
     command -v fwupdmgr >/dev/null 2>&1 || aptg install -y fwupd
     if command -v fwupdmgr >/dev/null 2>&1; then
         # fwupdmgr talks to the fwupd daemon; it is socket-activated normally
@@ -1094,7 +1161,7 @@ if [ "$(systemd-detect-virt 2>/dev/null || echo none)" = "none" ]; then
                 echo "Running: fwupdmgr update"
                 # -y answers confirmations; --no-reboot-check stops fwupdmgr
                 # from prompting to reboot (we only print a notice below).
-                if fwupdmgr update -y --no-reboot-check; then
+                if timeout 1800 fwupdmgr update -y --no-reboot-check; then
                     touch /var/run/reboot-required
                     echo "fwupdmgr update" >> /var/run/reboot-required.pkgs
                     echo "***********************************************************************"
@@ -1175,10 +1242,17 @@ if [ -n "$llama_bin" ]; then
     echo "llama.cpp version: $("$llama_bin" --version 2>&1 | grep -m1 '^version:' | sed 's/^version: *//')"
     echo "  To check the version yourself, run: $llama_bin --version"
     # Locate the source checkout the binary was built from (build/bin/<exe>)
+    # or fall back to standard install locations (e.g. /opt/llama.cpp when
+    # binaries were copied into /usr/local/bin/).
     llama_src="$(dirname "$llama_bin")"
     while [ "$llama_src" != "/" ] && [ ! -d "$llama_src/.git" ]; do
         llama_src="$(dirname "$llama_src")"
     done
+    if [ ! -d "$llama_src/.git" ]; then
+        for cand_src in /opt/llama.cpp /root/llama.cpp /home/*/llama.cpp; do
+            if [ -d "$cand_src/.git" ]; then llama_src="$cand_src"; break; fi
+        done
+    fi
     if [ -d "$llama_src/.git" ]; then
         # Git checkout: compare commits against upstream (no GitHub API / rate
         # limit, and no reliance on the build number, which is 0 when the
@@ -1190,9 +1264,13 @@ if [ -n "$llama_bin" ]; then
             if [ "$llama_owner" != "root" ]; then sudo -H -u "$llama_owner" "$@"; else "$@"; fi
         }
         echo "Checking for llama.cpp update..."
-        llama_run timeout 600 git -C "$llama_src" fetch --quiet 2>/dev/null
+        llama_run timeout 600 git -C "$llama_src" fetch --quiet 2>/dev/null || true
         llama_head="$(llama_run git -C "$llama_src" rev-parse HEAD 2>/dev/null)"
-        llama_upstream="$(llama_run git -C "$llama_src" rev-parse '@{u}' 2>/dev/null)"
+        llama_upstream="$(llama_run git -C "$llama_src" rev-parse '@{u}' 2>/dev/null || true)"
+        if [ -z "$llama_upstream" ]; then
+            # Shallow/detached clones (e.g. from install_llama_cpp_ubuntu24.04.sh)
+            llama_upstream="$(llama_run git -C "$llama_src" ls-remote origin refs/heads/master 2>/dev/null | awk '{print $1}')"
+        fi
         echo "llama.cpp checkout: $llama_src (owner $llama_owner), commit ${llama_head:0:9}"
         if [ -z "$llama_head" ] || [ -z "$llama_upstream" ]; then
             echo "Could not compare llama.cpp against upstream (fetch failed or no tracking branch). Skipping update."
@@ -1200,24 +1278,46 @@ if [ -n "$llama_bin" ]; then
             echo "llama.cpp already up to date (${llama_head:0:9})."
         else
             echo "Updating llama.cpp: ${llama_head:0:9} -> ${llama_upstream:0:9} (rebuilding $llama_src)"
-            llama_cmake_args=""
-            # Keep the same GPU backend the existing build used
-            if grep -q '^GGML_CUDA:BOOL=ON' "$llama_src/build/CMakeCache.txt" 2>/dev/null; then
-                llama_cmake_args="-DGGML_CUDA=ON"
-            elif grep -q '^GGML_HIP:BOOL=ON' "$llama_src/build/CMakeCache.txt" 2>/dev/null; then
-                llama_cmake_args="-DGGML_HIP=ON"
-            elif grep -q '^GGML_VULKAN:BOOL=ON' "$llama_src/build/CMakeCache.txt" 2>/dev/null; then
-                llama_cmake_args="-DGGML_VULKAN=ON"
+            # Pull (or shallow fetch+reset when detached); reuse existing CMakeCache
+            # when present so Ninja/static/CUDA/Vulkan SDK flags are preserved.
+            llama_pull_ok=0
+            if llama_run git -C "$llama_src" rev-parse '@{u}' >/dev/null 2>&1; then
+                llama_run git -C "$llama_src" pull --ff-only && llama_pull_ok=1
+            else
+                llama_run git -C "$llama_src" fetch --depth=1 origin master \
+                    && llama_run git -C "$llama_src" reset --hard FETCH_HEAD && llama_pull_ok=1
             fi
-            llama_run git -C "$llama_src" pull --ff-only \
-                && llama_run cmake -S "$llama_src" -B "$llama_src/build" $llama_cmake_args \
-                && llama_run cmake --build "$llama_src/build" --config Release -j"$(nproc)" \
-                && echo "llama.cpp rebuilt. Restart any running llama-server for it to take effect." \
-                || echo "WARNING: llama.cpp update failed."
+            llama_cfg_ok=0
+            if [ "$llama_pull_ok" -eq 1 ]; then
+                if [ -f "$llama_src/build/CMakeCache.txt" ]; then
+                    llama_cfg_ok=1
+                else
+                    llama_run cmake -S "$llama_src" -B "$llama_src/build" && llama_cfg_ok=1
+                fi
+            fi
+            if [ "$llama_cfg_ok" -eq 1 ] && llama_run cmake --build "$llama_src/build" --config Release -j"$(nproc)"; then
+                # If installed into /usr/local/bin (copied, not symlinked), atomically replace
+                if [ "$(dirname "$llama_bin")" = "/usr/local/bin" ]; then
+                    for lf in "$llama_src"/build/bin/llama-*; do
+                        [ -f "$lf" ] && [ -x "$lf" ] || continue
+                        lname="$(basename "$lf")"
+                        install -m 755 "$lf" "/usr/local/bin/.$lname.new" \
+                            && mv -f "/usr/local/bin/.$lname.new" "/usr/local/bin/$lname"
+                    done
+                fi
+                echo "llama.cpp rebuilt. Restart any running llama-server for it to take effect."
+            else
+                echo "WARNING: llama.cpp update failed."
+            fi
         fi
     elif command -v brew >/dev/null 2>&1 && brew list llama.cpp >/dev/null 2>&1; then
         echo "Updating llama.cpp via Homebrew..."
-        brew upgrade llama.cpp || echo "WARNING: llama.cpp update failed."
+        brew_owner="$(stat -c %U "$(command -v brew)" 2>/dev/null || echo root)"
+        if [ "$brew_owner" != "root" ]; then
+            sudo -H -u "$brew_owner" brew upgrade llama.cpp || echo "WARNING: llama.cpp update failed."
+        else
+            brew upgrade llama.cpp || echo "WARNING: llama.cpp update failed."
+        fi
     else
         echo "No git checkout or package manager install found for llama.cpp."
         echo "  Update manually: https://github.com/ggml-org/llama.cpp/releases"
@@ -1235,12 +1335,13 @@ vllm_bin=""
 if command -v vllm >/dev/null 2>&1; then
     vllm_bin="$(readlink -f "$(command -v vllm)")"
 else
-    vllm_homes="${VLLM_VENV:+$VLLM_VENV }"
-    [ -n "${SUDO_USER:-}" ] && vllm_homes="$vllm_homes$(getent passwd "$SUDO_USER" | cut -d: -f6)/vllm-install/.vllm "
+    vllm_homes=()
+    [ -n "${VLLM_VENV:-}" ] && vllm_homes+=("$VLLM_VENV")
+    [ -n "${SUDO_USER:-}" ] && vllm_homes+=("$(getent passwd "$SUDO_USER" | cut -d: -f6)/vllm-install/.vllm")
     for vllm_home in /home/*/vllm-install/.vllm /root/vllm-install/.vllm /opt/vllm/.vllm /opt/vllm-install/.vllm; do
-        vllm_homes="$vllm_homes$vllm_home "
+        vllm_homes+=("$vllm_home")
     done
-    for vllm_venv in $vllm_homes; do
+    for vllm_venv in "${vllm_homes[@]}"; do
         if [ -x "$vllm_venv/bin/python" ] && [ -x "$vllm_venv/bin/vllm" ]; then
             vllm_bin="$vllm_venv/bin/vllm"
             break
@@ -1338,9 +1439,22 @@ fi
 if [ -x /etc/ca-certificates/update.d/jks-keystore ] || dpkg -s ca-certificates-java >/dev/null 2>&1; then
     aptg install --only-upgrade -y ca-certificates-java >/dev/null 2>&1 || true
 fi
-# Snap / Flatpak apps bundle their own libraries and CA stores
+# Snap / Flatpak / Homebrew apps bundle their own libraries and CA stores
 command -v snap >/dev/null 2>&1 && { echo "Refreshing snaps..."; timeout 1800 snap refresh || true; }
 command -v flatpak >/dev/null 2>&1 && { echo "Updating flatpaks..."; timeout 1800 flatpak update -y --noninteractive || true; }
+if command -v brew >/dev/null 2>&1; then
+    brew_owner="$(stat -c %U "$(command -v brew)" 2>/dev/null || echo root)"
+    if [ "$brew_owner" != "root" ]; then
+        echo "Updating Homebrew (as $brew_owner)..."
+        sudo -H -u "$brew_owner" timeout 1800 brew update && sudo -H -u "$brew_owner" timeout 1800 brew upgrade || true
+    fi
+fi
+# Tailscale status check (package itself is updated by apt above)
+if command -v tailscale >/dev/null 2>&1; then
+    echo "Tailscale detected: $(tailscale version 2>/dev/null | head -n1)"
+    ts_state="$(tailscale status --json 2>/dev/null | grep -oE '"BackendState": *"[^"]+"' | head -n1 | cut -d'"' -f4)"
+    [ -n "$ts_state" ] && [ "$ts_state" != "Running" ] && echo "WARNING: Tailscale state is '$ts_state' (check: tailscale status)."
+fi
 # Unattended security updates should stay enabled between runs of this script
 if dpkg -s unattended-upgrades >/dev/null 2>&1 && ! grep -qs 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades; then
     echo "Enabling unattended security upgrades (/etc/apt/apt.conf.d/20auto-upgrades)."
@@ -1357,18 +1471,22 @@ fi
 # these two packages are upgraded - never the venv's other deps (e.g. the DGX
 # Spark vLLM venv holds a pinned NVIDIA torch that a blanket upgrade would break).
 echo "Refreshing certifi + pip in Python venvs..."
-for venv_cfg in $(find /home /root /opt /srv -maxdepth 5 -name pyvenv.cfg -not -path '*/site-packages/*' 2>/dev/null); do
+while IFS= read -r venv_cfg; do
     venv_dir="$(dirname "$venv_cfg")"
     venv_py="$venv_dir/bin/python"
     [ -x "$venv_py" ] || continue
     venv_owner="$(stat -c %U "$venv_dir" 2>/dev/null || echo root)"
-    if [ "$venv_owner" != "root" ]; then venv_exec="sudo -H -u $venv_owner"; else venv_exec=""; fi
-    venv_before="$($venv_exec "$venv_py" -c 'import certifi; print(certifi.__version__)' 2>/dev/null)"
-    timeout 300 $venv_exec "$venv_py" -m pip install --quiet --disable-pip-version-check --upgrade pip certifi >/dev/null 2>&1 \
+    venv_run() {
+        if [ "$venv_owner" != "root" ]; then sudo -H -u "$venv_owner" "$@"; else "$@"; fi
+    }
+    venv_before="$(venv_run "$venv_py" -c 'import certifi; print(certifi.__version__)' 2>/dev/null)"
+    timeout 300 bash -c '
+        if [ "$1" != "root" ]; then exec sudo -H -u "$1" "$2" -m pip install --quiet --disable-pip-version-check --upgrade pip certifi; else exec "$2" -m pip install --quiet --disable-pip-version-check --upgrade pip certifi; fi
+    ' _ "$venv_owner" "$venv_py" >/dev/null 2>&1 \
         || { echo "  $venv_dir: pip/certifi upgrade failed (skipped)"; continue; }
-    venv_after="$($venv_exec "$venv_py" -c 'import certifi; print(certifi.__version__)' 2>/dev/null)"
+    venv_after="$(venv_run "$venv_py" -c 'import certifi; print(certifi.__version__)' 2>/dev/null)"
     echo "  $venv_dir: certifi ${venv_before:-none} -> ${venv_after:-?}"
-done
+done < <(find /home /root /opt /srv -maxdepth 5 -name pyvenv.cfg -not -path '*/site-packages/*' 2>/dev/null)
 
 # --- Language runtimes: remove distrusted CAs from their own trust stores ---
 # Cleaning the system store (above) only protects code that READS it. Several
@@ -1532,20 +1650,11 @@ echo "-----------------------------------------------------------------------"
 
 # --- Crontab setup ---
 # On Debian/Ubuntu-family systems (incl. Raspberry Pi OS, Proxmox) that already
-# have cron installed (this script does not install it), schedule
-# /home/ubuntu/update_core.sh every Saturday at 04:00, plus once at boot.
-# update_core.sh downloads the latest copy of THIS script from GitHub and then
-# runs it, so each weekly run uses the current GitHub version.
-# If /home/ubuntu/update_core.sh doesn't exist (no 'ubuntu' user, e.g. Debian
-# or Raspberry Pi OS), this script is scheduled directly at the same time.
-# Its self-update step still pulls the GitHub version first.
-# The entry is rewritten every run: all older update_core.sh /
-# update_ubuntu14.04.sh lines are removed first, so a stale entry (e.g. the
-# daily /root/update_core.sh line update_core.sh used to add) can't cause
-# duplicate runs. update_core.sh only adds its own cron line when none
-# mentioning update_core.sh exists, so it leaves this one alone.
-# PATH is set because cron's default PATH lacks /usr/sbin and /snap/bin.
-# Always run with /bin/bash: works even if the file lost its exec bit.
+# have cron installed (this script does not install it), check for a root
+# crontab entry running every Saturday at 02:00 (plus @reboot). If missing or
+# on an older schedule, add/update it and restart cron so it takes effect.
+# Runs /home/ubuntu/update_core.sh when present (which downloads and runs the
+# latest GitHub copy of THIS script), otherwise runs this script directly.
 SELF="$(readlink -f "$0" 2>/dev/null)"
 os_family="$(. /etc/os-release 2>/dev/null; echo "${ID:-} ${ID_LIKE:-}")"
 core_script=/home/ubuntu/update_core.sh
@@ -1563,27 +1672,35 @@ else
         cron_target=""
     fi
     if [ -n "$cron_target" ]; then
-        cron_new="$(mktemp)"
-        crontab -u root -l 2>/dev/null \
-            | grep -v -e 'update_core\.sh' -e 'update_ubuntu14\.04\.sh' -e '^# managed by update_ubuntu14.04' -e '^PATH=' \
-            > "$cron_new" || true
         # 'timeout' caps a whole run (update_core.sh + this script) at 8 hours, so
         # a run that hangs can't block the following weeks. GNU timeout signals
         # its entire process group (apt, curl, docker, ...), with -k sending
         # SIGKILL 5 min later to anything that ignores SIGTERM. If dpkg was cut
         # off mid-upgrade, the next run repairs it first (dpkg --configure -a).
         cron_cmd="timeout -k 300 8h /bin/bash $cron_target >> $cron_log 2>&1"
-        {
-            echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
-            cat "$cron_new"
-            echo "# managed by update_ubuntu14.04.sh - weekly (Saturday 04:00) full update"
-            echo "0 4 * * 6 $cron_cmd"
-            # 120 s delay: let the network come up (update_core.sh exits if it can't reach GitHub)
-            echo "@reboot sleep 120 && $cron_cmd"
-        } | crontab -u root -
-        rm -f "$cron_new"
-        systemctl enable --now cron >/dev/null 2>&1 || true
-        echo "Crontab: $cron_target runs Saturdays 04:00 and at boot (log: $cron_log)."
+        cron_weekly="0 2 * * 6 $cron_cmd"
+        cron_cur="$(crontab -u root -l 2>/dev/null || true)"
+        if printf '%s\n' "$cron_cur" | grep -qxF "$cron_weekly"; then
+            echo "Crontab already configured: $cron_target runs Saturdays 02:00 (log: $cron_log)."
+            systemctl enable --now cron >/dev/null 2>&1 || true
+        else
+            cron_new="$(mktemp)"
+            printf '%s\n' "$cron_cur" \
+                | grep -v -e 'update_core\.sh' -e 'update_ubuntu14\.04\.sh' -e '^# managed by update_ubuntu14.04' -e '^PATH=' \
+                > "$cron_new" || true
+            {
+                echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+                cat "$cron_new"
+                echo "# managed by update_ubuntu14.04.sh - weekly (Saturday 02:00) full update"
+                echo "$cron_weekly"
+                # 120 s delay: let the network come up (update_core.sh exits if it can't reach GitHub)
+                echo "@reboot sleep 120 && $cron_cmd"
+            } | crontab -u root -
+            rm -f "$cron_new"
+            systemctl enable cron >/dev/null 2>&1 || true
+            systemctl restart cron >/dev/null 2>&1 || service cron restart >/dev/null 2>&1 || true
+            echo "Crontab updated & cron restarted: $cron_target runs Saturdays 02:00 and at boot (log: $cron_log)."
+        fi
     else
         echo "WARNING: could not determine a script path to schedule; cron not configured."
     fi
@@ -1601,9 +1718,12 @@ fi
 # --- so a pve-kernel upgrade would otherwise go unreported) ---
 if [ "$is_pve" = "yes" ]; then
     pve_running_kernel="$(uname -r)"
-    pve_latest_kernel="$(dpkg -l 'pve-kernel-[0-9]*' 2>/dev/null | awk '/^ii/{print $2}' | sed 's/^pve-kernel-//' | sort -V | tail -n1)"
+    pve_latest_kernel="$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'proxmox-kernel-[0-9]*' 'pve-kernel-[0-9]*' 2>/dev/null \
+        | awk '$1 == "ii" {print $2}' \
+        | sed -E 's/^(proxmox|pve)-kernel-//; s/-signed$//' \
+        | sort -V | tail -n1)"
     if [ -n "$pve_latest_kernel" ] && [ "$pve_running_kernel" != "$pve_latest_kernel" ]; then
-        echo "pve-kernel-$pve_latest_kernel" >> /var/run/reboot-required.pkgs
+        echo "proxmox-kernel-$pve_latest_kernel" >> /var/run/reboot-required.pkgs
         touch /var/run/reboot-required
         echo "Newer Proxmox kernel installed (running: $pve_running_kernel, installed: $pve_latest_kernel)."
     fi
@@ -1639,7 +1759,7 @@ bg_grubvar() {
 bg_entry() {
     local cfg=/boot/grub/grub.cfg sub ent
     sub="$(grep -o "\$menuentry_id_option 'gnulinux-advanced-[^']*'" "$cfg" 2>/dev/null | head -n1 | sed "s/.*'\(.*\)'/\1/")"
-    ent="$(grep -F "'gnulinux-$1-advanced-" "$cfg" 2>/dev/null | head -n1 | sed "s/.*\$menuentry_id_option '\([^']*\)'.*/\1/")"
+    ent="$(grep -F "'gnulinux-$1-advanced-" "$cfg" 2>/dev/null | grep -vi 'recovery' | head -n1 | sed "s/.*\$menuentry_id_option '\([^']*\)'.*/\1/")"
     [ -n "$ent" ] && echo "${sub:+$sub>}$ent"
 }
 # DKMS modules installed for kernel <ref> are also installed for kernel <v>
@@ -1674,7 +1794,7 @@ bg_setup() {
     if ! echo " $(bg_grubvar GRUB_CMDLINE_LINUX_DEFAULT) $(bg_grubvar GRUB_CMDLINE_LINUX) " | grep -q ' panic='; then
         [ -f /etc/default/grub.bak-bootguard ] || cp -a /etc/default/grub /etc/default/grub.bak-bootguard
         if grep -q '^GRUB_CMDLINE_LINUX_DEFAULT=' /etc/default/grub; then
-            sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="\(.*\)"/GRUB_CMDLINE_LINUX_DEFAULT="\1 panic=10"/' /etc/default/grub
+            sed -i -E "s|^GRUB_CMDLINE_LINUX_DEFAULT=([\"'])(.*)\1|GRUB_CMDLINE_LINUX_DEFAULT=\1\2 panic=10\1|" /etc/default/grub
         else
             echo 'GRUB_CMDLINE_LINUX_DEFAULT="panic=10"' >> /etc/default/grub
         fi
@@ -1907,13 +2027,14 @@ if [ -n "$offer_upgrade" ]; then
                         buster)   debian_next="bullseye" ;;
                         bullseye) debian_next="bookworm" ;;
                         bookworm) debian_next="trixie" ;;
+                        trixie)   debian_next="forky" ;;
                         *)        debian_next="" ;;
                     esac
                     if [ -n "$debian_next" ]; then
                         echo "Rewriting apt sources: $os_codename -> $debian_next"
-                        sed -i "s/$os_codename/$debian_next/g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null
+                        sed -i "s/$os_codename/$debian_next/g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null
                         # Security suite naming changed from 'X/updates' to 'X-security' in bullseye
-                        sed -i "s|$debian_next/updates|$debian_next-security|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null
+                        sed -i "s|$debian_next/updates|$debian_next-security|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null
                         aptg update && aptg full-upgrade -y
                         echo "Debian release upgrade complete. Reboot, then re-run this script."
                     else
