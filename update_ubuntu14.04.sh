@@ -19,10 +19,11 @@ echo "Running update_ubuntu14.04.sh at $now
                             |_|                                             |___|
 
 
-Version:  2.7.4
-Last Updated:  12/08/2026
-Updated by:  Antigravity (Gemini)
-    Proxmox VE 9 deb822 (.sources) enterprise/Ceph repo disabling + proxmox-kernel-* reboot detection, Saturday 02:00 crontab check with automatic cron restart, self-update cmp check (no redundant re-exec/double banner), pre-upgrade /boot & / disk space guard, SNMP installed-only --only-upgrade fix, scope_repo_key backup moved out of sources.list.d, 2x faster CA store scanning (single openssl call per cert), llama.cpp /opt/llama.cpp + CMakeCache preservation + /usr/local/bin reinstall, uv/Homebrew/Tailscale coverage, Docker daemon check + Watchtower cron timeout, Boot guard single-quote & recovery-entry fixes, Debian .sources + trixie->forky upgrade support, safe space-handling in find/venv/keystore loops, fwupdmgr update timeout.
+Version:  2.7.5
+Last Updated:  12/13/2026
+Updated by:  Claude (Opus 5.5)
+    TensorFold native CLI update (only if installed; re-runs the signed website installer as the install's owner, glibc 2.28+/OpenSSL 3 checks).
+    (Previously in 2.7.4: Proxmox VE 9 deb822 (.sources) enterprise/Ceph repo disabling + proxmox-kernel-* reboot detection, Saturday 02:00 crontab check with automatic cron restart, self-update cmp check (no redundant re-exec/double banner), pre-upgrade /boot & / disk space guard, SNMP installed-only --only-upgrade fix, scope_repo_key backup moved out of sources.list.d, 2x faster CA store scanning (single openssl call per cert), llama.cpp /opt/llama.cpp + CMakeCache preservation + /usr/local/bin reinstall, uv/Homebrew/Tailscale coverage, Docker daemon check + Watchtower cron timeout, Boot guard single-quote & recovery-entry fixes, Debian .sources + trixie->forky upgrade support, safe space-handling in find/venv/keystore loops, fwupdmgr update timeout.)
     (Previously in 2.7.3: boot guard, kernel vs. DKMS safety net, vLLM pip upgrade, hang protection, CA trust-store cleanup, rotated vendor apt key auto-refresh, pnpm/llama.cpp/vLLM updates, fwupd, Proxmox VE support, tmux, Docker one-shot Watchtower, Ollama digest verification, ClamAV/rkhunter/maldet)
 
 This supports ( ignore the file name - it's a legacy name 🫤 ):
@@ -1426,6 +1427,82 @@ else
     echo "vLLM not found (not on PATH, none in ~/vllm-install/.vllm). Skipping."
     echo "  Set VLLM_VENV=/path/to/venv to point this script at a custom location."
 fi
+
+# --- TensorFold native CLI (only update if already installed) ---
+# https://tensorfold.dev/#install - the website installer puts the CLI under the
+# installing user's ~/.tensorfold (PATH set by ~/.tensorfold/env), which is not
+# on root's PATH under sudo/cron. So search PATH, then every ~/.tensorfold.
+# There is no apt repo and no documented Linux upgrade command; the installer
+# fetches the latest stable release (and verifies its signature + checksum), so
+# re-running it as the install's owner is the upgrade. Requirements from the
+# docs: glibc 2.28+, OpenSSL 3 with Ed25519, curl, tar. Manual archive installs
+# (tensorfold-native) are only reported, never touched.
+echo "-----------------------------------------------------------------------"
+tf_bins=()
+if command -v tensorfold >/dev/null 2>&1; then
+    tf_bins+=("$(readlink -f "$(command -v tensorfold)")")
+fi
+for tf_cand in /root/.tensorfold/bin/tensorfold /home/*/.tensorfold/bin/tensorfold; do
+    [ -x "$tf_cand" ] && tf_bins+=("$(readlink -f "$tf_cand")")
+done
+if [ "${#tf_bins[@]}" -gt 0 ]; then
+    tf_glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')"
+    tf_ossl="$(openssl version 2>/dev/null | awk '{print $2}')"
+    tf_ok=1
+    if [ -n "$tf_glibc" ] && [ "$(printf '%s\n%s\n' 2.28 "$tf_glibc" | sort -V | head -n1)" != "2.28" ]; then
+        echo "TensorFold needs glibc 2.28+ (this system has $tf_glibc). Skipping update."; tf_ok=0
+    fi
+    case "$tf_ossl" in
+        3.*) ;;
+        *) echo "TensorFold's installer needs OpenSSL 3 (found: ${tf_ossl:-none}). Skipping update."; tf_ok=0 ;;
+    esac
+    # Download the installer once; run it per install owner so files in their
+    # ~/.tensorfold are not turned root-owned. Never pipe a partial download to sh.
+    tf_tmp=""
+    if [ "$tf_ok" -eq 1 ]; then
+        tf_tmp="$(mktemp -d)"
+        chmod 755 "$tf_tmp"
+        if curl -fsSL -m 120 -o "$tf_tmp/install.sh" https://tensorfold.dev/install.sh && [ -s "$tf_tmp/install.sh" ]; then
+            chmod 644 "$tf_tmp/install.sh"
+        else
+            echo "WARNING: could not download the TensorFold installer. Skipping update."; tf_ok=0
+        fi
+    fi
+    printf '%s\n' "${tf_bins[@]}" | sort -u | while IFS= read -r tf_bin; do
+        tf_owner="$(stat -c %U "$tf_bin" 2>/dev/null || echo root)"
+        tf_home="$(getent passwd "$tf_owner" | cut -d: -f6)"
+        tf_run() {
+            if [ "$tf_owner" != "root" ]; then sudo -H -u "$tf_owner" "$@"; else "$@"; fi
+        }
+        tf_before="$(tf_run timeout 30 "$tf_bin" --version 2>/dev/null | head -n1)"
+        echo "TensorFold detected: ${tf_before:-unknown version} ($tf_bin, owner $tf_owner)"
+        if [ "$tf_ok" -ne 1 ]; then
+            continue
+        fi
+        if [ -z "$tf_home" ] || [ "$tf_bin" != "$(readlink -f "$tf_home/.tensorfold/bin/tensorfold" 2>/dev/null)" ]; then
+            echo "  Not a website-installer install (not in ~$tf_owner/.tensorfold); update it manually:"
+            echo "  https://tensorfold.dev/#install"
+            continue
+        fi
+        echo "Updating TensorFold for $tf_owner (installer picks the latest stable release)..."
+        if tf_run env HOME="$tf_home" timeout 900 sh "$tf_tmp/install.sh" </dev/null; then
+            tf_after="$(tf_run timeout 30 "$tf_bin" --version 2>/dev/null | head -n1)"
+            if [ "$tf_before" = "$tf_after" ]; then
+                echo "TensorFold already up to date (${tf_after:-unknown})."
+            else
+                echo "TensorFold updated: ${tf_before:-unknown} -> ${tf_after:-unknown}"
+            fi
+        else
+            echo "WARNING: TensorFold update failed or timed out; the existing install is unchanged."
+        fi
+    done
+    [ -n "$tf_tmp" ] && rm -rf "$tf_tmp"
+fi
+if command -v tensorfold-native >/dev/null 2>&1; then
+    echo "TensorFold archive install found: $(command -v tensorfold-native) ($(timeout 30 tensorfold-native --version 2>/dev/null | head -n1))"
+    echo "  Archive installs are not auto-updated; download a new archive from https://tensorfold.dev/#install"
+fi
+[ "${#tf_bins[@]}" -eq 0 ] && ! command -v tensorfold-native >/dev/null 2>&1 && echo "TensorFold not found. Skipping."
 
 # --- TLS certificates & security housekeeping ---
 echo "-----------------------------------------------------------------------"
